@@ -82,6 +82,7 @@ MTOOLS = 'MTools'
 CREATE_POPULATION = 'create_population'
 CREATE_SOURCE = 'create_source'
 CREATE_SPECIES = 'create_species'
+RESAMPLE_TRAJECTORIES = 'resample_trajectories'
 MCORE = 'MCore'
 ESTIMATE_WEIGHTS = 'EstimateWeights'
 M_SOURCE_NAME = 'processing'  # Name of the data source in M's population

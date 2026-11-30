@@ -764,6 +764,13 @@ def readWarpSpeciesPixelSize(speciesFile: str) -> float:
     return float(readWarpSpeciesParam(speciesFile, 'PixelSize'))
 
 
+def readWarpSpeciesTemporalSamples(speciesFile: str) -> int:
+    """Number of temporal samples of the particle pose trajectories of an M species
+    (create_species --temporal_samples, or MTools resample_trajectories --samples).
+    Both are set together; the movement one is returned."""
+    return int(readWarpSpeciesParam(speciesFile, 'TemporalResolutionMovement'))
+
+
 def readWarpSpeciesDiameter(speciesFile: str) -> float:
     """Particle diameter (Å) of an M species: create_species --diameter."""
     return float(readWarpSpeciesParam(speciesFile, 'DiameterAngstrom'))

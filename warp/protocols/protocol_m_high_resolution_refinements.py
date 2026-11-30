@@ -50,12 +50,12 @@ from warp.constants import MTOOLS, TILTSERIES_SETTINGS, CREATE_POPULATION, CREAT
     PROCESSING_SPECIES_HALF1, PROCESSING_SPECIES_HALF2, OUPUT_AVERAGE_SUBTOMOGRAM, PROCESSING_SPECIES_SPECIES, \
     PROCESSING_SPECIES_MASK, OUTPUT_MASK_SUBTOMOGRAM, SPECIES_FOLDER, OUTPUT_CTF_SERIES, TOMOSTAR_FOLDER, \
     OUTPUT_FSCS, PROCESSING_SPECIES_FSC, \
-    TILTIMAGES_FOLDER, ESTIMATE_WEIGHTS, M_SOURCE_NAME, M_REFINEMENT_TEMP, M_WEIGHTS_FSC_PATTERNS
+    TILTIMAGES_FOLDER, RESAMPLE_TRAJECTORIES, ESTIMATE_WEIGHTS, M_SOURCE_NAME, M_REFINEMENT_TEMP, M_WEIGHTS_FSC_PATTERNS
 from warp.protocols.protocol_base_tomo import ProtWarpTomoBase
 from warp.utils import parseCtfXMLFile, extractGlobalResolution, modifyStarFileMultiTable, copyWarpSettings, \
     copyWarpTsXml, readWarpSettingsTomoDims, readWarpTsMoviePaths, readWarpTsGeometry, writeWarpTiltImages, \
     getWarpTiltImageName, readWarpSettingsPixelSize, readWarpSpeciesPixelSize, readWarpSpeciesFsc, M_FSC_COLUMNS, \
-    readWarpSpeciesDiameter
+    readWarpSpeciesDiameter, readWarpSpeciesTemporalSamples
 
 logger = logging.getLogger(__name__)
 
@@ -137,7 +137,24 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         form.addParam('speciesFromPreviousRun', params.LabelParam,
                       condition='inputFromMProtocol',
                       label='The species (reference, mask, diameter, symmetry, temporal samples, '
-                            'pixel size and denoiser choice) is the one of the previous M run.')
+                            'pixel size and denoiser choice) is the one of the previous M run. '
+                            'Its temporal samples can be changed below (advanced).')
+        form.addParam('resampleTemporalSamples', params.IntParam, default=None,
+                      allowsNull=True,
+                      expertLevel=params.LEVEL_ADVANCED,
+                      condition='inputFromMProtocol',
+                      label='Resample temporal samples',
+                      help="Change the number of temporal samples of the particle pose "
+                           "trajectories before refining (MTools resample_trajectories --samples), "
+                           "so that M refines how each particle's position and orientation change "
+                           "through the tilt-series (along the accumulated dose). Usually between "
+                           "1 (small particles) and 3 (very large particles). Empty = keep the "
+                           "previous run's.\n\n"
+                           "In Warp's tutorial it is the last step (2 samples, 3.0 to 2.9 Å), "
+                           "after the CTF, stage angles and weights have converged, combined with "
+                           "image warp, particle poses, stage angles, magnification, Cs, defocus "
+                           "and Zernike 3rd order. The resampled species is this run's copy, so "
+                           "later continuations keep the new value.")
         form.addParam('diameter', params.IntParam, default=None,
                       condition='not inputFromMProtocol',
                       important=True,
@@ -151,7 +168,9 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                       expertLevel=params.LEVEL_ADVANCED,
                       condition='not inputFromMProtocol',
                       label='Temporal samples',
-                      help="Number of temporal samples in each particle pose's trajectory.")
+                      help="Number of temporal samples in each particle pose's trajectory. Usually "
+                           "1 in the first run; it can be raised later in a continuation run "
+                           "(Resample temporal samples).")
         form.addParam('angpix_resample', params.FloatParam, default=None,
                       expertLevel=params.LEVEL_ADVANCED,
                       condition='not inputFromMProtocol',
@@ -323,6 +342,8 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
             self._insertFunctionStep(self.prepareMDataStep, needsGPU=False)
             if self.estimateWeights.get() != WEIGHTS_NO:
                 self._insertFunctionStep(self.estimateWeightsStep, needsGPU=True)
+            if self.resampleTemporalSamples.get():
+                self._insertFunctionStep(self.resampleTrajectoriesStep, needsGPU=False)
         self._insertFunctionStep(self.refinementStep, needsGPU=True)
         self._insertFunctionStep(self.createOutputStep, needsGPU=False)
         self._insertFunctionStep(self.closeOutputStep, needsGPU=False)
@@ -529,6 +550,31 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
             f"--min_resolution {self.weightsMinResolution.get():g}",
         ]
         self.runProgram(ESTIMATE_WEIGHTS, None, args, useGpu=True)
+
+    def resampleTrajectoriesStep(self):
+        """Change the temporal samples of the particle pose trajectories of this run's
+        copy of the species (MTools resample_trajectories), as in the last step of Warp's
+        tutorial. MCore then refines the resampled trajectories."""
+        speciesFile = self._getProcessingSpeciesFile()
+        current = readWarpSpeciesTemporalSamples(speciesFile)
+        samples = self.resampleTemporalSamples.get()
+        if samples == current:
+            logger.info(cyanStr(f">>> The species already has {samples} temporal samples: "
+                                f"nothing to resample"))
+            return
+        logger.info(cyanStr(f">>> Resampling the particle trajectories: {current} -> {samples} "
+                            f"temporal samples..."))
+        args = [
+            f"--population {self._getProcessingPopulation()}",
+            f"--species {speciesFile}",
+            f"--samples {samples}",
+        ]
+        self.runProgram(MTOOLS, RESAMPLE_TRAJECTORIES, args)
+        newSamples = readWarpSpeciesTemporalSamples(speciesFile)
+        if newSamples != samples:
+            # Older MTools versions report errors on stderr but exit with 0
+            raise Exception(f'MTools resample_trajectories did not resample the species: it has '
+                            f'{newSamples} temporal samples, {samples} were requested.')
 
     def refinementStep(self):
         logger.info(cyanStr(">>> Running refinement with M..."))
@@ -1069,6 +1115,9 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         check that both are there. The previous run need not have finished: one that
         failed after the refinement (e.g. in the outputs) has a usable project."""
         errors = []
+        samples = self.resampleTemporalSamples.get()
+        if samples is not None and samples < 1:
+            errors.append('Resample temporal samples: the number of samples must be at least 1.')
         prevProt = self.inputToMProtocol.get()
         if prevProt is None:
             return errors  # Already reported by Scipion's input validation
@@ -1102,6 +1151,9 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         if self.inputFromMProtocol.get() and self.estimateWeights.get() != WEIGHTS_NO:
             summary.append(f"* Weights estimated before refining: "
                            f"{WEIGHTS_CHOICES[self.estimateWeights.get()].lower()}")
+        if self.inputFromMProtocol.get() and self.resampleTemporalSamples.get():
+            summary.append(f"* Particle trajectories resampled to "
+                           f"{self.resampleTemporalSamples.get()} temporal samples")
         if hasattr(self, 'globalResolution') and self.globalResolution.get() is not None:
             summary.append("* Global Resolution: %s Å" % self.globalResolution.get())
         return summary
