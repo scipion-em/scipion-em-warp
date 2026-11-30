@@ -141,19 +141,23 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                       label='Symmetry',
                       help='Default: C1. Symmetry of the template, e.g. C1, D7, O')
         form.addParam('temporal_samples', params.IntParam, default=1,
+                      expertLevel=params.LEVEL_ADVANCED,
                       condition='not inputFromMProtocol',
                       label='Temporal samples',
                       help="Number of temporal samples in each particle pose's trajectory.")
         form.addParam('angpix_resample', params.FloatParam, default=None,
+                      expertLevel=params.LEVEL_ADVANCED,
                       condition='not inputFromMProtocol',
                       allowsNull=True,
                       label='Angpix resample',
                       help="Resample half-maps and masks to this pixel size.")
         form.addParam('lowpass', params.FloatParam, default=None,
+                      expertLevel=params.LEVEL_ADVANCED,
                       condition='not inputFromMProtocol',
                       label='Gaussian low-pass filter',
                       help="Optional low-pass filter (in Å), applied to both half-maps")
         form.addParam('useDenoiser', params.BooleanParam, default=False,
+                      expertLevel=params.LEVEL_ADVANCED,
                       condition='not inputFromMProtocol',
                       label='Use the denoiser?',
                       help="Regularize the species maps with M's neural-network denoiser, trained "
@@ -167,9 +171,11 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
 
         form.addSection("Refinement")
         form.addParam('iter', params.IntParam, default=None,
+                      expertLevel=params.LEVEL_ADVANCED,
                       allowsNull=True,
                       label='Refinement sub-iterations',
-                      help='Number of refinement sub-iterations')
+                      help='Number of refinement sub-iterations. Empty = MCore default (3), '
+                           'as in all Warp examples.')
 
         form.addParam('refine_particles', params.BooleanParam, default=True,
                       label='Refine particle poses',
@@ -191,10 +197,6 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                            "the particle poses and the CTF have converged, as in Warp's "
                            "tutorial. Keep it only if the FSC improves over the previous run.")
 
-        form.addParam('refine_mag', params.BooleanParam, default=False,
-                      label='Refine anisotropic magnification',
-                      help="Refine anisotropic magnification")
-
         form.addParam('ctf_defocus', params.BooleanParam, default=True,
                       label='Refine defocus',
                       help="Refine defocus using a local search")
@@ -204,29 +206,45 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                       help="Refine defocus using a more exhaustive grid search in the first "
                            "sub-iteration; only works in combination with ctf_defocus")
 
-        form.addParam('ctf_phase', params.BooleanParam, default=False,
-                      label='Refine phase shift',
-                      help="Refine phase shift (phase plate data only)")
+        group = form.addGroup('Higher-order CTF and optics',
+                              expertLevel=params.LEVEL_ADVANCED,
+                              help='Late-stage refinements, worth trying near the resolution '
+                                   'limit in continuation runs. Add them one by one and keep '
+                                   'each only if the FSC improves.')
+        group.addParam('refine_mag', params.BooleanParam, default=False,
+                       expertLevel=params.LEVEL_ADVANCED,
+                       label='Refine anisotropic magnification',
+                       help="Refine anisotropic magnification")
 
-        form.addParam('ctf_cs', params.BooleanParam, default=False,
-                      label='Refine spherical aberration',
-                      help="Refine spherical aberration, which is also a proxy for pixel size")
+        group.addParam('ctf_phase', params.BooleanParam, default=False,
+                       expertLevel=params.LEVEL_ADVANCED,
+                       label='Refine phase shift',
+                       help="Refine phase shift (phase plate data only)")
 
-        form.addParam('ctf_zernike2', params.BooleanParam, default=False,
-                      label='Refine Zernike polynomials of 2nd order',
-                      help="Refine Zernike polynomials of 2nd order (slow)")
+        group.addParam('ctf_cs', params.BooleanParam, default=False,
+                       expertLevel=params.LEVEL_ADVANCED,
+                       label='Refine spherical aberration',
+                       help="Refine spherical aberration, which is also a proxy for pixel size")
 
-        form.addParam('ctf_zernike3', params.BooleanParam, default=False,
-                      label='Refine Zernike polynomials of 3rd order',
-                      help="Refine Zernike polynomials of 3rd order (beam tilt, trefoil – fast)")
+        group.addParam('ctf_zernike2', params.BooleanParam, default=False,
+                       expertLevel=params.LEVEL_ADVANCED,
+                       label='Refine Zernike polynomials of 2nd order',
+                       help="Refine Zernike polynomials of 2nd order (slow)")
 
-        form.addParam('ctf_zernike4', params.BooleanParam, default=False,
-                      label='Refine Zernike polynomials of 4th order',
-                      help="Refine Zernike polynomials of 4th order (slow)")
+        group.addParam('ctf_zernike3', params.BooleanParam, default=False,
+                       expertLevel=params.LEVEL_ADVANCED,
+                       label='Refine Zernike polynomials of 3rd order',
+                       help="Refine Zernike polynomials of 3rd order (beam tilt, trefoil – fast)")
 
-        form.addParam('ctf_zernike5', params.BooleanParam, default=False,
-                      label='Refine Zernike polynomials of 5th order',
-                      help="Refine Zernike polynomials of 5th order (fast)")
+        group.addParam('ctf_zernike4', params.BooleanParam, default=False,
+                       expertLevel=params.LEVEL_ADVANCED,
+                       label='Refine Zernike polynomials of 4th order',
+                       help="Refine Zernike polynomials of 4th order (slow)")
+
+        group.addParam('ctf_zernike5', params.BooleanParam, default=False,
+                       expertLevel=params.LEVEL_ADVANCED,
+                       label='Refine Zernike polynomials of 5th order',
+                       help="Refine Zernike polynomials of 5th order (fast)")
 
         form.addSection("Output")
         form.addParam('exportRelionParticles', params.BooleanParam, default=True,
