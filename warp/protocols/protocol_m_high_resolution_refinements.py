@@ -181,9 +181,15 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                       help="Refine image warp with a grid of XxY dimensions. "
                            "Examples: leave blank = don't refine, '1x1', '6x4'")
 
-        form.addParam('refine_stageangles', params.BooleanParam, default=True,
+        form.addParam('refine_stageangles', params.BooleanParam, default=False,
                       label='Refine stage angles',
-                      help="Refine stage angles (tilt series only)")
+                      help="Refine the per-tilt stage angles of each tilt-series (tilt series "
+                           "only). This is a global correction of the tilt-series geometry, "
+                           "fitted against the reference: with a poor reference it can absorb "
+                           "noise instead of correcting real errors.\n\n"
+                           "Usually enabled in a continuation run (Input from M protocol), once "
+                           "the particle poses and the CTF have converged, as in Warp's "
+                           "tutorial. Keep it only if the FSC improves over the previous run.")
 
         form.addParam('refine_mag', params.BooleanParam, default=False,
                       label='Refine anisotropic magnification',
