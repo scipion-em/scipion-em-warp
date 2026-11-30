@@ -53,10 +53,14 @@ from warp.constants import MTOOLS, TILTSERIES_SETTINGS, CREATE_POPULATION, CREAT
 from warp.protocols.protocol_base_tomo import ProtWarpTomoBase
 from warp.utils import parseCtfXMLFile, extractGlobalResolution, modifyStarFileMultiTable, copyWarpSettings, \
     copyWarpTsXml, readWarpSettingsTomoDims, readWarpTsMoviePaths, readWarpTsGeometry, writeWarpTiltImages, \
-    getWarpTiltImageName
+    getWarpTiltImageName, readWarpSettingsPixelSize, readWarpSpeciesPixelSize
 
 logger = logging.getLogger(__name__)
 PROCESSING_POPULATION = 'processing.population'
+# checkSetupStep: M's first reconstruction may be at most this many times worse (in Å)
+# than the input half-maps. A wrong conversion (handedness, coordinates, volume size,
+# alignment) gives a much worse map or noise; a correct one gives about the same or better.
+SETUP_RESOLUTION_TOLERANCE = 1.5
 
 
 class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
@@ -71,6 +75,10 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+        # Global resolution (Å) of the input half-maps (create_species) and of M's
+        # reconstruction with the imported geometry (MCore --iter 0), see checkSetupStep
+        self.inputResolution = Float()
+        self.setupResolution = Float()
 
     # --------------------------- DEFINE param functions ----------------------
     def _defineParams(self, form):
@@ -201,6 +209,19 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         form.addParam('ctf_zernike5', params.BooleanParam, default=False,
                       label='Refine Zernike polynomials of 5th order',
                       help="Refine Zernike polynomials of 5th order (fast)")
+
+        form.addSection("Output")
+        form.addParam('exportRelionParticles', params.BooleanParam, default=True,
+                      label='Export the particles for RELION?',
+                      help="Export M's refined particles as RELION 2D particle series "
+                           "(WarpTools ts_export_particles) and register them as the "
+                           "RelionParticles output, to continue in RELION. They are written at "
+                           "the species pixel size with the box of the output map, and can take "
+                           "a lot of disk: tens of GB for a few thousand particles at full "
+                           "resolution.\n\n"
+                           "If No, the protocol only outputs the map, the mask and the CTF. "
+                           "Continuing in M (Input from M protocol) doesn't need these particles: "
+                           "it takes the coordinates from the first M run's input particles.")
 
         # Threads = MCore --perdevice (worker processes per GPU), as in ProtWarpTSMotionCorr.
         # It replaces the --perdevice_refine option of older Warp versions, which MCore no
@@ -333,8 +354,19 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
             args.append("--ignore_unmatched")
 
         self.runProgram(MTOOLS, CREATE_SPECIES, args, useGpu=True)
+        # Resolution of the input half-maps, as measured by create_species: the
+        # reference for checkSetupStep
+        self.inputResolution.set(self._readSpeciesResolution())
+        self._store(self.inputResolution)
+        logger.info(cyanStr(f">>> Global resolution of the input half-maps: "
+                            f"{self.inputResolution.get():.2f} Å"))
 
     def checkSetupStep(self):
+        """Reconstruct the species with M's geometry before refining (MCore --iter 0:
+        no optimization, only particle extraction and reconstruction), and stop if the
+        result is clearly worse than the input half-maps. That is the sign of a wrong
+        conversion of the particles or the tilt-series (handedness, coordinates, volume
+        size, alignment), which a refinement would not fix."""
         logger.info(cyanStr(">>> Checking setup..."))
         args = [
             f"--population {self._getProcessingPopulation()}",
@@ -342,6 +374,20 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
             f"--perdevice {self.numberOfThreads.get()}"
         ]
         self.runProgram(MCORE, None, args, useGpu=True)
+
+        inRes = self.inputResolution.get()
+        setupRes = self._readSpeciesResolution()
+        self.setupResolution.set(setupRes)
+        self._store(self.setupResolution)
+        logger.info(cyanStr(f">>> Global resolution: input half-maps {inRes:.2f} Å, "
+                            f"M reconstruction with the imported geometry {setupRes:.2f} Å"))
+        if setupRes > SETUP_RESOLUTION_TOLERANCE * inRes:
+            raise Exception(f"M's reconstruction with the imported geometry is at {setupRes:.2f} Å, "
+                            f"much worse than the input half-maps ({inRes:.2f} Å; tolerance "
+                            f"{SETUP_RESOLUTION_TOLERANCE}x). The particles are most likely not where "
+                            f"M extracts them: check the defocus handedness and the Z inversion "
+                            f"options of the export run, its volume size, and the tilt-series "
+                            f"alignment. The refinement was not started.")
 
     def prepareMDataStep(self):
         """Continue from the previous M run: copy its Warp project so that this run
@@ -394,7 +440,11 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
             self.createOutputCTF(ts)
         self.createOutputAverage()
         self.createOutputMask()
-        self.createOutputParticles()
+        if self.exportRelionParticles.get():
+            self.createOutputParticles()
+        else:
+            logger.info(cyanStr(">>> Particles not exported for RELION (Export the particles for "
+                                "RELION? = No)"))
 
     # --------------------------- UTILS functions -----------------------------
     def _getPopulationPath(self) -> str:
@@ -402,6 +452,10 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
 
     def _getProcessingPopulation(self) -> str:
         return join(self._getPopulationPath(), PROCESSING_POPULATION)
+
+    def _getProcessingSpeciesFile(self) -> str:
+        processingFolder = self.getProcessingFolder()
+        return join(processingFolder, PROCESSING_SPECIES_SPECIES)
 
     def _getExportProt(self):
         """Export particles run of the first M run of the chain."""
@@ -460,11 +514,14 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         return tiltImages
 
     def getInputSetOfReParticles(self):
-        inReParticles = self.inReParticles.get()
-        if self.inputFromMProtocol.get():
-            mPrevProt = self.inputToMProtocol.get()
-            inReParticles = mPrevProt.RelionParticles
-        return inReParticles
+        """RELION particles the first M run of the chain started from. Their
+        coordinates are the ones every run's output particles refer to. The previous
+        run's RelionParticles output can't be used: it doesn't exist if that run didn't
+        export the particles (exportRelionParticles = No)."""
+        prot = self
+        while prot.inputFromMProtocol.get():
+            prot = prot.inputToMProtocol.get()
+        return prot.inReParticles.get()
 
     def getInputAverageSubtomogram(self):
         averageSubtomogram = self.averageSubtomogram.get()
@@ -592,7 +649,10 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
             outputTable = emtools.metadata.Table(columns=columnNames)
             outputStar = emtools.metadata.StarFile(outputFilePath, 'w')
             outputStar.writeHeader('', outputTable)
-            angpix = self.angpix_resample.get()
+            # Normalized coordinates (--normalized_coords) are fractions of Warp's
+            # volume: Tomo/Dimensions* (tilt-series pixels) x the tilt-series pixel size.
+            # M's coordinates (wrpCoordinate*) are in Å.
+            tsPixelSize = self._getTsPixelSize()
 
             for row in rows:
                 rowData = row._asdict()
@@ -606,9 +666,9 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                 anglePsi = self._getTemporalMean(rowData, 'wrpAnglePsi')
 
                 rowValues = [
-                    coordX / (angpix * self.x_dimension.get()),
-                    coordY / (angpix * self.y_dimension.get()),
-                    coordZ / (angpix * self.tomo_thickness.get()),
+                    coordX / (tsPixelSize * self.x_dimension.get()),
+                    coordY / (tsPixelSize * self.y_dimension.get()),
+                    coordZ / (tsPixelSize * self.tomo_thickness.get()),
                     angleRot,
                     angleTilt,
                     anglePsi,
@@ -636,8 +696,8 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                                                      join(relionFolder, OPTIMISATION_SET_STAR),
                                                      coordSet,
                                                      template='pseudosubtomograms%s.sqlite',
-                                                     tsSamplingRate=angpix,
-                                                     relionBinning=angpix / tsSet.getSamplingRate(),
+                                                     tsSamplingRate=tsSet.getSamplingRate(),
+                                                     relionBinning=self._getSpeciesPixelSize() / tsSet.getSamplingRate(),
                                                      boxSize=boxSize,
                                                      are2dStacks=are2dStacks,
                                                      acquisition=acq)
@@ -663,7 +723,7 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
             f"--input_directory {matchinFolder}",
             "--input_pattern *.star",
             f"--output_star {join(output, 'matching.star')}",
-            f"--output_angpix {self.angpix_resample.get()}",
+            f"--output_angpix {self._getSpeciesPixelSize()}",
             f"--box {boxSixe}",
             f"--diameter {self.diameter.get()}",
             "--relative_output_paths",
@@ -695,12 +755,11 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         fixVolume(half1)
         fixVolume(half2)
         vol.setFileName(volName)
-        sr = self.angpix_resample.get()
+        sr = self._getSpeciesPixelSize()
         vol.setSamplingRate(sr)
         vol.setHalfMaps([half1, half2])
         self._defineOutputs(**{OUPUT_AVERAGE_SUBTOMOGRAM: vol})
-        processingFolder = self.getProcessingFolder()
-        speciesFile = join(processingFolder, PROCESSING_SPECIES_SPECIES)
+        speciesFile = self._getProcessingSpeciesFile()
         self.globalResolution.set(extractGlobalResolution(speciesFile))
 
     def createOutputMask(self):
@@ -714,14 +773,40 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         copyFile(sourceMaskFilePath, maskFilePath)
         fixVolume(maskFilePath)
         volMask.setFileName(maskFilePath)
-        sr = self.angpix_resample.get()
+        sr = self._getSpeciesPixelSize()
         volMask.setSamplingRate(sr)
         self._defineOutputs(**{OUTPUT_MASK_SUBTOMOGRAM: volMask})
+
+    def _getSpeciesFile(self) -> str:
+        folder = self.getProcessingFolder()
+        speciesFile = join(folder, PROCESSING_SPECIES_SPECIES) if folder else ''
+        if not speciesFile or not exists(speciesFile):
+            raise Exception(f'No M species file found ({speciesFile or "no species folder"}).')
+        return speciesFile
+
+    def _getSpeciesPixelSize(self) -> float:
+        """Pixel size of the species maps (create_species --angpix_resample if given,
+        else the reference's), which the output maps and particles are written at."""
+        return readWarpSpeciesPixelSize(self._getSpeciesFile())
+
+    def _getTsPixelSize(self) -> float:
+        """Tilt-series pixel size of the Warp settings: the unit of Tomo/Dimensions*."""
+        return readWarpSettingsPixelSize(self._getTiltSeriesSettingsFn())
+
+    def _readSpeciesResolution(self) -> float:
+        """Global resolution (Å) stored in the species file."""
+        folder = self.getProcessingFolder()
+        speciesFile = self._getProcessingSpeciesFile() if folder else ''
+        resolution = extractGlobalResolution(speciesFile) if speciesFile and exists(speciesFile) else ''
+        if not resolution:
+            raise Exception(f'Unable to read the global resolution of the species '
+                            f'({speciesFile or "no species folder found"}).')
+        return float(resolution)
 
     def getProcessingFolder(self):
         # Return the first matching folder (you can modify this logic if needed)
         matchingFolder = ''
-        mFolder = self._getExtraPath(M_RESULT_FOLDER)
+        mFolder = self._getPopulationPath()
         speciesFolder = join(mFolder, SPECIES_FOLDER)
         if exists(speciesFolder):
             # Search for folder matching the pattern "processing_especies_*"
@@ -811,8 +896,24 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         return True
 
     def _cleanExtraFiles(self):
-        versionsFolder = join(self.getProcessingFolder(), 'versions')
-        cleanPath(versionsFolder)
+        """Called by Scipion when the run finishes successfully. Deletes what nothing
+        reads afterwards:
+        - the species and source versions/: full copies per version, which Warp writes
+          (Species.Commit, DataSource.Commit) but never reads back;
+        - m/refinement_temp/: MCore's working folder; it deletes and recreates its
+          staging and logs at each start;
+        - warp_tiltseries/tasks/: the work queue of ts_export_particles.
+        Kept: the population, source, XMLs, species files and tilt images (needed to
+        continue in M), and the exported particles (the RelionParticles output)."""
+        toClean = [join(self._getPopulationPath(), 'refinement_temp'),
+                   join(self._getTiltSeriesDir(), 'tasks'),
+                   join(self._getTiltSeriesDir(), 'versions')]
+        speciesFolder = self.getProcessingFolder()
+        if speciesFolder:
+            toClean.append(join(speciesFolder, 'versions'))
+        logger.info(cyanStr(">>> Removing files not needed after the run: " +
+                            ", ".join(path for path in toClean if exists(path))))
+        cleanPath(*toClean)
 
     def _markFailed(self, tsId: str, msg: str):
         """Drop a tilt-series from M's Warp project. create_source loads every
@@ -843,6 +944,11 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
 
     def _summary(self):
         summary = []
+        if self.inputResolution.get() is not None:
+            summary.append(f"* Input half-maps resolution: {self.inputResolution.get():.2f} Å")
+        if self.setupResolution.get() is not None:
+            summary.append(f"* Resolution with the imported geometry (before refining): "
+                           f"{self.setupResolution.get():.2f} Å")
         if hasattr(self, 'globalResolution') and self.globalResolution.get() is not None:
             summary.append("* Global Resolution: %s Å" % self.globalResolution.get())
         return summary

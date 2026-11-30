@@ -739,3 +739,21 @@ def readWarpSettingsTomoDims(settingsFile: str) -> Tuple[int, int, int]:
             raise ValueError(f'Warp settings {settingsFile} have no Tomo Dimensions{axis}')
         dims.append(int(float(node.get('Value'))))
     return tuple(dims)
+
+
+def readWarpSettingsPixelSize(settingsFile: str) -> float:
+    """Pixel size (Import/PixelSize) of a Warp .settings file: the pixel size of the
+    tilt-series, which Tomo/Dimensions* are given in."""
+    root = eTree.parse(settingsFile).getroot()
+    node = _getWarpSettingsImportParam(root, 'PixelSize')
+    return float(node.get('Value'))
+
+
+def readWarpSpeciesPixelSize(speciesFile: str) -> float:
+    """Pixel size of an M species (.species file): the pixel size of its maps, i.e.
+    create_species --angpix_resample if it was given, else the input maps' --angpix."""
+    root = eTree.parse(speciesFile).getroot()
+    for param in root.findall('Param'):
+        if param.attrib.get('Name') == 'PixelSize':
+            return float(param.attrib.get('Value'))
+    raise ValueError(f'The M species {speciesFile} has no PixelSize parameter')

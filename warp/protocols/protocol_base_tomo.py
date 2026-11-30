@@ -36,7 +36,8 @@ from pyworkflow.utils import cyanStr, makePath, redStr
 from tomo.objects import SetOfTiltSeriesM, SetOfTiltSeries
 from warp import Plugin, WARP_TOOLS, CREATE_SETTINGS, TOMOSTAR_EXT, TILTSERIES_SETTINGS, FRAMESERIES_FOLDER, \
     TILTSERIES_FOLDER, TOMOSTAR_FOLDER, MATCHING_FOLDER, RELION_FOLDER, TILTSTACK_FOLDER
-from warp.constants import AVERAGE_FOLDER, TILTIMAGES_FOLDER, WARP_TOOLS_GPU_ALGORITHMS, MCORE, MTOOLS
+from warp.constants import AVERAGE_FOLDER, TILTIMAGES_FOLDER, WARP_TOOLS_GPU_ALGORITHMS, MCORE, MTOOLS, \
+    OPTIMISATION_SET_STAR, MATCHING_PARTICLES_STAR, MATCHING_TOMOGRAMS_STAR
 from warp.convert import writeTsStar
 
 logger = logging.getLogger(__name__)
@@ -187,6 +188,25 @@ class ProtWarpTomoBase(EMProtocol, ABC):
         if not exists(tomogramFile):
             tomogramFile = join(self._getRelionFolder(), tomogramFile)
         return tomogramFile
+
+    def writeOptimisationSetStar(self, relionFolder: str) -> str:
+        """Rewrite the optimisation set written by WarpTools ts_export_particles.
+
+        With --relative_output_paths, Warp makes the paths relative to the output STAR
+        file itself instead of to its folder (ExportParticlesTiltseries:
+        pathsRelativeTo = Path.GetFullPath(OutputStarFile)). The tomograms file comes
+        out right, but the particles file is the output STAR file itself, and relative
+        to itself it becomes an empty string: "_rlnTomoParticlesFile" with no value,
+        which the STAR readers can't parse."""
+        optFile = join(relionFolder, OPTIMISATION_SET_STAR)
+        particlesFile = self.normalizeOptimizationPath(join(relionFolder, MATCHING_PARTICLES_STAR))
+        tomogramsFile = self.normalizeOptimizationPath(join(relionFolder, MATCHING_TOMOGRAMS_STAR))
+        logger.info(cyanStr(">>> Rewriting optimisation set STAR file..."))
+        with open(optFile, 'w') as f:
+            f.write('data_\n\n')
+            f.write(f'_rlnTomoParticlesFile {particlesFile}\n')
+            f.write(f'_rlnTomoTomogramsFile {tomogramsFile}\n')
+        return optFile
 
     def normalizeOptimizationPath(self, optimizationValue:str) -> str:
         optimizationFile = optimizationValue

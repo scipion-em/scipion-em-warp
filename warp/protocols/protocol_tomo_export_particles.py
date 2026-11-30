@@ -43,7 +43,7 @@ from tomo.objects import SetOfTiltSeries, SetOfCTFTomoSeries, SetOfCoordinates3D
     SetOfLandmarkModels, LandmarkModel
 from tomo.utils import getTsIdsIntersection, getTsIdsDicts, getPresentAcqOrdersTsAndCtf
 from warp import WARP_TOOLS, TS_EXPORT_PARTICLES, \
-    OPTIMISATION_SET_STAR, MATCHING_PARTICLES_STAR, MATCHING_TOMOGRAMS_STAR, \
+    MATCHING_PARTICLES_STAR, MATCHING_TOMOGRAMS_STAR, \
     TS_IMPORT_ALIGNMENTS, TOMOSTAR_EXT, tomoStarFields
 from warp.convert import writeTiltImagesTsStar
 from warp.protocols.protocol_base_tomo import ProtWarpTomoBase
@@ -753,25 +753,6 @@ class ProtWarpExportParticles(ProtWarpTomoBase):
             f.write('\n'.join(xfLines) + '\n')
         with open(join(tiltstackFolder, f'{tsId}.tlt'), 'w') as f:
             f.write('\n'.join(tltLines) + '\n')
-
-    def writeOptimisationSetStar(self, relionFolder):
-        optFile = join(relionFolder, OPTIMISATION_SET_STAR)
-
-        particlesFile = self.normalizeOptimizationPath(
-            join(relionFolder, MATCHING_PARTICLES_STAR)
-        )
-        tomogramsFile = self.normalizeOptimizationPath(
-            join(relionFolder, MATCHING_TOMOGRAMS_STAR)
-        )
-
-        logger.info(cyanStr(">>> Rewriting optimisation set STAR file..."))
-
-        with open(optFile, 'w') as f:
-            f.write('data_\n\n')
-            f.write(f'_rlnTomoParticlesFile {particlesFile}\n')
-            f.write(f'_rlnTomoTomogramsFile {tomogramsFile}\n')
-
-        return optFile
 
     def cleanIntermediateResults(self):
         # The exported particles and STAR files don't reference the tilt images
