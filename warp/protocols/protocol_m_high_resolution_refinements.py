@@ -235,9 +235,11 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                            "Continuing in M (Input from M protocol) doesn't need these particles: "
                            "it takes the coordinates from the first M run's input particles.")
 
-        # Threads = MCore --perdevice (worker processes per GPU), as in ProtWarpTSMotionCorr.
-        # It replaces the --perdevice_refine option of older Warp versions, which MCore no
-        # longer accepts. The steps run serially, so the threads aren't used for anything else.
+        # Threads = MCore worker processes per GPU, as in ProtWarpTSMotionCorr. It replaces
+        # the --perdevice_refine option of older Warp versions, which MCore no longer
+        # accepts. runProgram passes it as a repeated --devicelist with --perdevice 1, so
+        # the workers are spread over the GPUs (see runProgram). The steps run serially,
+        # so the threads aren't used for anything else.
         form.addParallelSection(threads=1, mpi=0)
         form.addHidden(GPU_LIST, params.StringParam, default='0',
                        label='Choose GPU IDs:', validators=[params.NonEmpty],
@@ -383,9 +385,8 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         args = [
             f"--population {self._getProcessingPopulation()}",
             "--iter 0",
-            f"--perdevice {self.numberOfThreads.get()}"
         ]
-        self.runProgram(MCORE, None, args, useGpu=True)
+        self.runProgram(MCORE, None, args, useGpu=True, perDevice=self.numberOfThreads.get())
 
         inRes = self.inputResolution.get()
         setupRes = self._readSpeciesResolution()
@@ -598,9 +599,8 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
             msg += "* Refine Zernike polynomials of 5th order (fast)\n"
             cmd.append("--ctf_zernike5")
 
-        cmd.append(f"--perdevice {self.numberOfThreads.get()}")
         logger.info(cyanStr(msg))
-        self.runProgram(MCORE, None, cmd, useGpu=True)
+        self.runProgram(MCORE, None, cmd, useGpu=True, perDevice=self.numberOfThreads.get())
 
     @staticmethod
     def _getTemporalMean(rowData, prefix):

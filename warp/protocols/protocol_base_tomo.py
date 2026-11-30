@@ -130,20 +130,31 @@ class ProtWarpTomoBase(EMProtocol, ABC):
                    algorithm: Optional[str],
                    args: List[str],
                    useGpu: bool = False,
-                   othersCmds: Optional[str] = '') -> None:
+                   othersCmds: Optional[str] = '',
+                   perDevice: int = 1) -> None:
         """Run a Warp/M program. args holds the arguments, either as whole options
         ("--name value") or as separate tokens; they are joined with spaces. With
         useGpu, the GPUs chosen in Scipion are passed to the program: WarpTools
         distributed commands get --device_list and MCore --devicelist. MTools has no
         such option, so it gets them as CUDA_VISIBLE_DEVICES (it runs on the first
         one). Only MTools gets the variable: it renumbers the GPUs from 0, which would
-        make the explicit device IDs of the other programs wrong."""
+        make the explicit device IDs of the other programs wrong.
+
+        perDevice (MCore only) is the number of worker processes per GPU. MCore's
+        local provisioner fills every slot of a device before using the next one
+        (slots 0,0,0,0,1,1,...), so with fewer series than slots the workers pile up
+        on the first GPU and run out of memory, while the other GPUs stay idle. To
+        spread them, the GPU list is repeated perDevice times and MCore gets
+        --perdevice 1: the slots become 0,1,2,3,0,1,... and every GPU gets a worker
+        before any gets a second one. The total number of workers is the same."""
         args = list(args)  # Don't modify the caller's list
         programCmd = Plugin.getProgram(program, algorithm)
         gpuList = self.getGpuList()
         if useGpu and gpuList:
             if program == MCORE:
-                args.append(f"--devicelist {' '.join(map(str, gpuList))}")
+                roundRobin = list(gpuList) * max(1, int(perDevice))
+                args.append(f"--devicelist {' '.join(map(str, roundRobin))}")
+                args.append("--perdevice 1")
             elif program == MTOOLS:
                 programCmd = f"export CUDA_VISIBLE_DEVICES={','.join(map(str, gpuList))} && {programCmd}"
             elif algorithm in WARP_TOOLS_GPU_ALGORITHMS:
