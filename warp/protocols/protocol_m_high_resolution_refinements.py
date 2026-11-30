@@ -454,8 +454,12 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         return join(self._getPopulationPath(), PROCESSING_POPULATION)
 
     def _getProcessingSpeciesFile(self) -> str:
-        processingFolder = self.getProcessingFolder()
-        return join(processingFolder, PROCESSING_SPECIES_SPECIES)
+        """The M species file (.species) of this run's population."""
+        folder = self.getProcessingFolder()
+        speciesFile = join(folder, PROCESSING_SPECIES_SPECIES) if folder else ''
+        if not speciesFile or not exists(speciesFile):
+            raise Exception(f'No M species file found ({speciesFile or "no species folder"}).')
+        return speciesFile
 
     def _getExportProt(self):
         """Export particles run of the first M run of the chain."""
@@ -777,17 +781,10 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         volMask.setSamplingRate(sr)
         self._defineOutputs(**{OUTPUT_MASK_SUBTOMOGRAM: volMask})
 
-    def _getSpeciesFile(self) -> str:
-        folder = self.getProcessingFolder()
-        speciesFile = join(folder, PROCESSING_SPECIES_SPECIES) if folder else ''
-        if not speciesFile or not exists(speciesFile):
-            raise Exception(f'No M species file found ({speciesFile or "no species folder"}).')
-        return speciesFile
-
     def _getSpeciesPixelSize(self) -> float:
         """Pixel size of the species maps (create_species --angpix_resample if given,
         else the reference's), which the output maps and particles are written at."""
-        return readWarpSpeciesPixelSize(self._getSpeciesFile())
+        return readWarpSpeciesPixelSize(self._getProcessingSpeciesFile())
 
     def _getTsPixelSize(self) -> float:
         """Tilt-series pixel size of the Warp settings: the unit of Tomo/Dimensions*."""
@@ -795,12 +792,10 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
 
     def _readSpeciesResolution(self) -> float:
         """Global resolution (Å) stored in the species file."""
-        folder = self.getProcessingFolder()
-        speciesFile = self._getProcessingSpeciesFile() if folder else ''
-        resolution = extractGlobalResolution(speciesFile) if speciesFile and exists(speciesFile) else ''
+        speciesFile = self._getProcessingSpeciesFile()
+        resolution = extractGlobalResolution(speciesFile)
         if not resolution:
-            raise Exception(f'Unable to read the global resolution of the species '
-                            f'({speciesFile or "no species folder found"}).')
+            raise Exception(f'Unable to read the global resolution of the species ({speciesFile}).')
         return float(resolution)
 
     def getProcessingFolder(self):
