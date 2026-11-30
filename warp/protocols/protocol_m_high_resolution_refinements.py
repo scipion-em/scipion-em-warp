@@ -54,7 +54,8 @@ from warp.constants import MTOOLS, TILTSERIES_SETTINGS, CREATE_POPULATION, CREAT
 from warp.protocols.protocol_base_tomo import ProtWarpTomoBase
 from warp.utils import parseCtfXMLFile, extractGlobalResolution, modifyStarFileMultiTable, copyWarpSettings, \
     copyWarpTsXml, readWarpSettingsTomoDims, readWarpTsMoviePaths, readWarpTsGeometry, writeWarpTiltImages, \
-    getWarpTiltImageName, readWarpSettingsPixelSize, readWarpSpeciesPixelSize, readWarpSpeciesFsc, M_FSC_COLUMNS
+    getWarpTiltImageName, readWarpSettingsPixelSize, readWarpSpeciesPixelSize, readWarpSpeciesFsc, M_FSC_COLUMNS, \
+    readWarpSpeciesDiameter
 
 logger = logging.getLogger(__name__)
 PROCESSING_POPULATION = 'processing.population'
@@ -126,24 +127,34 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                            'current resolution')
 
         form.addSection("Species")
+        form.addParam('speciesFromPreviousRun', params.LabelParam,
+                      condition='inputFromMProtocol',
+                      label='The species (reference, mask, diameter, symmetry, temporal samples, '
+                            'pixel size and denoiser choice) is the one of the previous M run.')
         form.addParam('diameter', params.IntParam, default=None,
+                      condition='not inputFromMProtocol',
                       important=True,
                       label='Molecule diameter (Å)',
                       help=' Molecule diameter in Angstrom.')
         form.addParam('symmetry', params.StringParam, default='C1',
+                      condition='not inputFromMProtocol',
                       label='Symmetry',
                       help='Default: C1. Symmetry of the template, e.g. C1, D7, O')
         form.addParam('temporal_samples', params.IntParam, default=1,
+                      condition='not inputFromMProtocol',
                       label='Temporal samples',
                       help="Number of temporal samples in each particle pose's trajectory.")
         form.addParam('angpix_resample', params.FloatParam, default=None,
+                      condition='not inputFromMProtocol',
                       allowsNull=True,
                       label='Angpix resample',
                       help="Resample half-maps and masks to this pixel size.")
         form.addParam('lowpass', params.FloatParam, default=None,
+                      condition='not inputFromMProtocol',
                       label='Gaussian low-pass filter',
                       help="Optional low-pass filter (in Å), applied to both half-maps")
         form.addParam('useDenoiser', params.BooleanParam, default=False,
+                      condition='not inputFromMProtocol',
                       label='Use the denoiser?',
                       help="Regularize the species maps with M's neural-network denoiser, trained "
                            "on the half-maps when the species is created and after each "
@@ -529,20 +540,6 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
             prot = prot.inputToMProtocol.get()
         return prot.inReParticles.get()
 
-    def getInputAverageSubtomogram(self):
-        averageSubtomogram = self.averageSubtomogram.get()
-        if self.inputFromMProtocol.get():
-            mPrevProt = self.inputToMProtocol.get()
-            averageSubtomogram = mPrevProt.AverageSubTomogram
-        return averageSubtomogram
-
-    def getRefMask(self):
-        refMask = self.refMask.get()
-        if self.inputFromMProtocol.get():
-            mPrevProt = self.inputToMProtocol.get()
-            refMask = mPrevProt.MaskSubTomogram
-        return refMask
-
     def refinement(self, populationPath):
         msg = ">>>Refinement with 2D Image Warp: \n"
         cmd = [
@@ -731,7 +728,8 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
             f"--output_star {join(output, 'matching.star')}",
             f"--output_angpix {self._getSpeciesPixelSize()}",
             f"--box {boxSixe}",
-            f"--diameter {self.diameter.get()}",
+            # From the species: in a continuation run the form's diameter is not used
+            f"--diameter {readWarpSpeciesDiameter(self._getProcessingSpeciesFile()):g}",
             "--relative_output_paths",
             "--normalized_coords",
             "--2d"
@@ -953,7 +951,7 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
     def _validate(self):
         errors = []
         if self.inputFromMProtocol.get():
-            return errors
+            return self._validatePreviousMRun()
         exportProt = self.exportProt.get()
         if exportProt is None:
             return errors  # Already reported by Scipion's input validation
@@ -961,6 +959,29 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
             errors.append('The Warp export particles run has no Warp settings file.')
         elif not self._getExportTsIds():
             errors.append('The Warp export particles run has no tilt-series prepared for Warp.')
+        return errors
+
+    def _validatePreviousMRun(self):
+        """A continuation run copies the previous run's Warp project (prepareMDataStep)
+        and reads the volume size from the export run of the chain (_insertAllSteps):
+        check that both are there. The previous run need not have finished: one that
+        failed after the refinement (e.g. in the outputs) has a usable project."""
+        errors = []
+        prevProt = self.inputToMProtocol.get()
+        if prevProt is None:
+            return errors  # Already reported by Scipion's input validation
+        prevName = prevProt.getRunName()
+        if not exists(prevProt._getProcessingPopulation()):
+            errors.append(f'The previous M run ({prevName}) has no M population '
+                          f'({PROCESSING_POPULATION}): it did not get to create it.')
+        elif not prevProt.getProcessingFolder() or \
+                not exists(join(prevProt.getProcessingFolder(), PROCESSING_SPECIES_SPECIES)):
+            errors.append(f'The previous M run ({prevName}) has no M species: it did not get '
+                          f'to create it.')
+        exportProt = self._getExportProt()
+        if exportProt is None or not exists(exportProt._getTiltSeriesSettingsFn()):
+            errors.append('The Warp export particles run of the first M run of the chain is '
+                          'missing or has no Warp settings file.')
         return errors
 
     def _summary(self):

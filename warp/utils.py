@@ -749,14 +749,24 @@ def readWarpSettingsPixelSize(settingsFile: str) -> float:
     return float(node.get('Value'))
 
 
+def readWarpSpeciesParam(speciesFile: str, name: str) -> str:
+    """Value of a top-level <Param Name="name"> of an M species (.species file)."""
+    root = eTree.parse(speciesFile).getroot()
+    for param in root.findall('Param'):
+        if param.attrib.get('Name') == name:
+            return param.attrib.get('Value')
+    raise ValueError(f'The M species {speciesFile} has no {name} parameter')
+
+
 def readWarpSpeciesPixelSize(speciesFile: str) -> float:
     """Pixel size of an M species (.species file): the pixel size of its maps, i.e.
     create_species --angpix_resample if it was given, else the input maps' --angpix."""
-    root = eTree.parse(speciesFile).getroot()
-    for param in root.findall('Param'):
-        if param.attrib.get('Name') == 'PixelSize':
-            return float(param.attrib.get('Value'))
-    raise ValueError(f'The M species {speciesFile} has no PixelSize parameter')
+    return float(readWarpSpeciesParam(speciesFile, 'PixelSize'))
+
+
+def readWarpSpeciesDiameter(speciesFile: str) -> float:
+    """Particle diameter (Å) of an M species: create_species --diameter."""
+    return float(readWarpSpeciesParam(speciesFile, 'DiameterAngstrom'))
 
 
 # FSC curves of an M species (<species>_fsc.star), in the order they are output:
