@@ -277,7 +277,7 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                        help="Refine Zernike polynomials of 5th order (fast)")
 
         form.addSection("Output")
-        form.addParam('exportRelionParticles', params.BooleanParam, default=True,
+        form.addParam('exportRelionParticles', params.BooleanParam, default=False,
                       label='Export the particles for RELION?',
                       help="Export M's refined particles as RELION 2D particle series "
                            "(WarpTools ts_export_particles) and register them as the "
