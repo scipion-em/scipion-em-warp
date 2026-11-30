@@ -83,6 +83,11 @@ CREATE_POPULATION = 'create_population'
 CREATE_SOURCE = 'create_source'
 CREATE_SPECIES = 'create_species'
 MCORE = 'MCore'
+ESTIMATE_WEIGHTS = 'EstimateWeights'
+M_SOURCE_NAME = 'processing'  # Name of the data source in M's population
+M_REFINEMENT_TEMP = 'refinement_temp'
+# Per-series FSC files MCore leaves in refinement_temp/<source>/, read by EstimateWeights
+M_WEIGHTS_FSC_PATTERNS = ('*_fsc.mrc', '*_fscparticles.mrc', '*_fscparticles.star')
 
 
 # -------------[LABELS]----------------

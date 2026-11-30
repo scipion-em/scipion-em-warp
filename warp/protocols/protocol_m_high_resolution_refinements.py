@@ -50,7 +50,7 @@ from warp.constants import MTOOLS, TILTSERIES_SETTINGS, CREATE_POPULATION, CREAT
     PROCESSING_SPECIES_HALF1, PROCESSING_SPECIES_HALF2, OUPUT_AVERAGE_SUBTOMOGRAM, PROCESSING_SPECIES_SPECIES, \
     PROCESSING_SPECIES_MASK, OUTPUT_MASK_SUBTOMOGRAM, SPECIES_FOLDER, OUTPUT_CTF_SERIES, TOMOSTAR_FOLDER, \
     OUTPUT_FSCS, PROCESSING_SPECIES_FSC, \
-    TILTIMAGES_FOLDER
+    TILTIMAGES_FOLDER, ESTIMATE_WEIGHTS, M_SOURCE_NAME, M_REFINEMENT_TEMP, M_WEIGHTS_FSC_PATTERNS
 from warp.protocols.protocol_base_tomo import ProtWarpTomoBase
 from warp.utils import parseCtfXMLFile, extractGlobalResolution, modifyStarFileMultiTable, copyWarpSettings, \
     copyWarpTsXml, readWarpSettingsTomoDims, readWarpTsMoviePaths, readWarpTsGeometry, writeWarpTiltImages, \
@@ -58,6 +58,13 @@ from warp.utils import parseCtfXMLFile, extractGlobalResolution, modifyStarFileM
     readWarpSpeciesDiameter
 
 logger = logging.getLogger(__name__)
+
+# Estimate weights before refining (continuation runs)
+WEIGHTS_NO = 0
+WEIGHTS_PER_SERIES = 1
+WEIGHTS_PER_TILT = 2
+WEIGHTS_CHOICES = ['No', 'Per tilt-series', 'Per tilt, averaged over all series']
+WEIGHTS_ARGS = {WEIGHTS_PER_SERIES: '--resolve_items', WEIGHTS_PER_TILT: '--resolve_frames'}
 PROCESSING_POPULATION = 'processing.population'
 # checkSetupStep: M's first reconstruction may be at most this many times worse (in Å)
 # than the input half-maps. A wrong conversion (handedness, coordinates, volume size,
@@ -206,6 +213,29 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                       help="Refine defocus using a more exhaustive grid search in the first "
                            "sub-iteration; only works in combination with ctf_defocus")
 
+        form.addParam('estimateWeights', params.EnumParam, default=WEIGHTS_NO,
+                      choices=WEIGHTS_CHOICES, display=params.EnumParam.DISPLAY_COMBO,
+                      condition='inputFromMProtocol',
+                      label='Estimate weights before refining',
+                      help="Estimate B-factor weights (Warp's EstimateWeights) from the per-series "
+                           "FSCs of the previous M run, and apply them in this run's refinement "
+                           "and reconstruction. They down-weight the data with less signal.\n\n"
+                           "- Per tilt-series (--resolve_items): one weight per tilt-series, "
+                           "e.g. for series with thicker ice, drift or a poorer alignment.\n"
+                           "- Per tilt, averaged over all series (--resolve_frames): one weight per "
+                           "tilt index, mostly the loss of signal with the accumulated dose.\n\n"
+                           "The weights are stored in the tilt-series metadata, so later "
+                           "continuations keep them (a new estimation replaces them). In Warp's "
+                           "tutorial (apoferritin) they brought no gain; they matter for uneven "
+                           "data. Keep them only if the FSC improves over the previous run.")
+
+        form.addParam('weightsMinResolution', params.FloatParam, default=20,
+                      expertLevel=params.LEVEL_ADVANCED,
+                      condition=f'inputFromMProtocol and estimateWeights != {WEIGHTS_NO}',
+                      label='Weights: minimum resolution (Å)',
+                      help="Lowest resolution of the FSC considered when fitting the weights "
+                           "(EstimateWeights --min_resolution).")
+
         group = form.addGroup('Higher-order CTF and optics',
                               expertLevel=params.LEVEL_ADVANCED,
                               help='Late-stage refinements, worth trying near the resolution '
@@ -291,6 +321,8 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
             self._insertFunctionStep(self.checkSetupStep, needsGPU=True)
         else:
             self._insertFunctionStep(self.prepareMDataStep, needsGPU=False)
+            if self.estimateWeights.get() != WEIGHTS_NO:
+                self._insertFunctionStep(self.estimateWeightsStep, needsGPU=True)
         self._insertFunctionStep(self.refinementStep, needsGPU=True)
         self._insertFunctionStep(self.createOutputStep, needsGPU=False)
         self._insertFunctionStep(self.closeOutputStep, needsGPU=False)
@@ -350,7 +382,7 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
     def createSourcesStep(self):
         logger.info(cyanStr(">>> Creating sources..."))
         args = [
-            "--name", "processing",
+            "--name", M_SOURCE_NAME,
             "--population", self._getProcessingPopulation(),
             "--processing_settings", self._getTiltSeriesSettingsFn()
         ]
@@ -445,7 +477,16 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         cleanPath(self._getExtraPath())
         makePath(self._getExtraPath())
 
-        shutil.copytree(join(prevExtra, M_RESULT_FOLDER), self._getPopulationPath(), symlinks=True)
+        # MCore's working folder is not copied: MCore recreates it, and in a run that failed
+        # during the refinement it holds large per-worker partial maps. Only the per-series
+        # FSCs are kept, for EstimateWeights (estimateWeightsStep).
+        shutil.copytree(join(prevExtra, M_RESULT_FOLDER), self._getPopulationPath(), symlinks=True,
+                        ignore=shutil.ignore_patterns(M_REFINEMENT_TEMP))
+        prevFscFiles = self._getWeightsFscFiles(join(prevExtra, M_RESULT_FOLDER))
+        if prevFscFiles:
+            makePath(self._getWeightsFscDir())
+            for fscFile in prevFscFiles:
+                copyFile(fscFile, join(self._getWeightsFscDir(), basename(fscFile)))
 
         tsStarDir = self._getTsStarDir()
         tsDir = self._getTiltSeriesDir()
@@ -466,6 +507,28 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
 
         # realpath: a chain of continuations links straight to the first run's images
         createLink(realpath(join(prevExtra, TILTIMAGES_FOLDER)), self._getTiltImagesDir())
+
+    def estimateWeightsStep(self):
+        """Estimate B-factor weights from the previous run's per-series FSCs (copied by
+        prepareMDataStep) and write them into this run's tilt-series XMLs, as in Warp's
+        tutorial (EstimateWeights, then MCore). It has to run before refinementStep:
+        MCore deletes refinement_temp/<source>/ when it starts."""
+        mode = self.estimateWeights.get()
+        logger.info(cyanStr(f">>> Estimating weights: {WEIGHTS_CHOICES[mode]}..."))
+        nFsc = len(glob.glob(join(self._getWeightsFscDir(), '*_fsc.mrc')))
+        if not nFsc:
+            raise Exception("The previous M run left no per-series FSC files "
+                            f"({M_REFINEMENT_TEMP}/{M_SOURCE_NAME}/*_fsc.mrc): it did not finish "
+                            "a refinement, or it was run with a plugin version that deleted them. "
+                            "Run the continuation without estimating weights.")
+        logger.info(cyanStr(f">>> Per-series FSCs found for {nFsc} tilt-series"))
+        args = [
+            f"--population {self._getProcessingPopulation()}",
+            f"--source {M_SOURCE_NAME}",
+            WEIGHTS_ARGS[mode],
+            f"--min_resolution {self.weightsMinResolution.get():g}",
+        ]
+        self.runProgram(ESTIMATE_WEIGHTS, None, args, useGpu=True)
 
     def refinementStep(self):
         logger.info(cyanStr(">>> Running refinement with M..."))
@@ -490,6 +553,14 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
 
     def _getProcessingPopulation(self) -> str:
         return join(self._getPopulationPath(), PROCESSING_POPULATION)
+
+    def _getWeightsFscDir(self, populationPath: str = None) -> str:
+        """Folder where MCore leaves the per-series FSCs EstimateWeights reads."""
+        return join(populationPath or self._getPopulationPath(), M_REFINEMENT_TEMP, M_SOURCE_NAME)
+
+    def _getWeightsFscFiles(self, populationPath: str = None) -> list:
+        fscDir = self._getWeightsFscDir(populationPath)
+        return [f for pattern in M_WEIGHTS_FSC_PATTERNS for f in glob.glob(join(fscDir, pattern))]
 
     def _getProcessingSpeciesFile(self) -> str:
         """The M species file (.species) of this run's population."""
@@ -943,18 +1014,25 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         reads afterwards:
         - the species and source versions/: full copies per version, which Warp writes
           (Species.Commit, DataSource.Commit) but never reads back;
-        - m/refinement_temp/: MCore's working folder; it deletes and recreates its
-          staging and logs at each start;
+        - m/refinement_temp/: MCore's working folder (it deletes and recreates its
+          staging and logs at each start), except the per-series FSCs in
+          refinement_temp/<source>/ (about 1.5 MB per series), which EstimateWeights
+          reads in a continuation run;
         - warp_tiltseries/tasks/: the work queue of ts_export_particles.
         Kept: the population, source, XMLs, species files and tilt images (needed to
         continue in M), and the exported particles (the RelionParticles output)."""
-        toClean = [join(self._getPopulationPath(), 'refinement_temp'),
-                   join(self._getTiltSeriesDir(), 'tasks'),
-                   join(self._getTiltSeriesDir(), 'versions')]
+        refinementTemp = join(self._getPopulationPath(), M_REFINEMENT_TEMP)
+        fscDir = self._getWeightsFscDir()
+        keep = set(self._getWeightsFscFiles())
+        toClean = [path for path in glob.glob(join(refinementTemp, '*')) if path != fscDir]
+        toClean += [path for path in glob.glob(join(fscDir, '*')) if path not in keep]
+        toClean += [join(self._getTiltSeriesDir(), 'tasks'),
+                    join(self._getTiltSeriesDir(), 'versions')]
         speciesFolder = self.getProcessingFolder()
         if speciesFolder:
             toClean.append(join(speciesFolder, 'versions'))
-        logger.info(cyanStr(">>> Removing files not needed after the run: " +
+        logger.info(cyanStr(f">>> Removing files not needed after the run ({len(keep)} per-series "
+                            f"FSC files kept for EstimateWeights): " +
                             ", ".join(path for path in toClean if exists(path))))
         cleanPath(*toClean)
 
@@ -1002,6 +1080,12 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                 not exists(join(prevProt.getProcessingFolder(), PROCESSING_SPECIES_SPECIES)):
             errors.append(f'The previous M run ({prevName}) has no M species: it did not get '
                           f'to create it.')
+        if self.estimateWeights.get() != WEIGHTS_NO and \
+                not glob.glob(join(self._getWeightsFscDir(prevProt._getPopulationPath()), '*_fsc.mrc')):
+            errors.append(f'Estimate weights: the previous M run ({prevName}) has no per-series '
+                          f'FSC files ({M_REFINEMENT_TEMP}/{M_SOURCE_NAME}/*_fsc.mrc). They are '
+                          'written by a refinement and kept after the run since this plugin '
+                          'version; runs cleaned by an earlier version no longer have them.')
         exportProt = self._getExportProt()
         if exportProt is None or not exists(exportProt._getTiltSeriesSettingsFn()):
             errors.append('The Warp export particles run of the first M run of the chain is '
@@ -1015,6 +1099,9 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         if self.setupResolution.get() is not None:
             summary.append(f"* Resolution with the imported geometry (before refining): "
                            f"{self.setupResolution.get():.2f} Å")
+        if self.inputFromMProtocol.get() and self.estimateWeights.get() != WEIGHTS_NO:
+            summary.append(f"* Weights estimated before refining: "
+                           f"{WEIGHTS_CHOICES[self.estimateWeights.get()].lower()}")
         if hasattr(self, 'globalResolution') and self.globalResolution.get() is not None:
             summary.append("* Global Resolution: %s Å" % self.globalResolution.get())
         return summary

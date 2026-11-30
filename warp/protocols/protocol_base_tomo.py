@@ -36,7 +36,7 @@ from pyworkflow.utils import cyanStr, makePath, redStr
 from tomo.objects import SetOfTiltSeriesM, SetOfTiltSeries
 from warp import Plugin, WARP_TOOLS, CREATE_SETTINGS, TOMOSTAR_EXT, TILTSERIES_SETTINGS, FRAMESERIES_FOLDER, \
     TILTSERIES_FOLDER, TOMOSTAR_FOLDER, MATCHING_FOLDER, RELION_FOLDER, TILTSTACK_FOLDER
-from warp.constants import AVERAGE_FOLDER, TILTIMAGES_FOLDER, WARP_TOOLS_GPU_ALGORITHMS, MCORE, MTOOLS, \
+from warp.constants import AVERAGE_FOLDER, TILTIMAGES_FOLDER, WARP_TOOLS_GPU_ALGORITHMS, MCORE, MTOOLS, ESTIMATE_WEIGHTS, \
     OPTIMISATION_SET_STAR, MATCHING_PARTICLES_STAR, MATCHING_TOMOGRAMS_STAR
 from warp.convert import writeTsStar
 
@@ -135,9 +135,9 @@ class ProtWarpTomoBase(EMProtocol, ABC):
         """Run a Warp/M program. args holds the arguments, either as whole options
         ("--name value") or as separate tokens; they are joined with spaces. With
         useGpu, the GPUs chosen in Scipion are passed to the program: WarpTools
-        distributed commands get --device_list and MCore --devicelist. MTools has no
-        such option, so it gets them as CUDA_VISIBLE_DEVICES (it runs on the first
-        one). Only MTools gets the variable: it renumbers the GPUs from 0, which would
+        distributed commands get --device_list and MCore --devicelist. MTools and
+        EstimateWeights have no such option, so they get them as CUDA_VISIBLE_DEVICES
+        (they run on the first one). Only they get the variable: it renumbers the GPUs from 0, which would
         make the explicit device IDs of the other programs wrong.
 
         perDevice (MCore only) is the number of worker processes per GPU. MCore's
@@ -155,7 +155,7 @@ class ProtWarpTomoBase(EMProtocol, ABC):
                 roundRobin = list(gpuList) * max(1, int(perDevice))
                 args.append(f"--devicelist {' '.join(map(str, roundRobin))}")
                 args.append("--perdevice 1")
-            elif program == MTOOLS:
+            elif program in (MTOOLS, ESTIMATE_WEIGHTS):
                 programCmd = f"export CUDA_VISIBLE_DEVICES={','.join(map(str, gpuList))} && {programCmd}"
             elif algorithm in WARP_TOOLS_GPU_ALGORITHMS:
                 args.append(f"--device_list {' '.join(map(str, gpuList))}")
