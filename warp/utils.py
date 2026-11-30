@@ -757,3 +757,25 @@ def readWarpSpeciesPixelSize(speciesFile: str) -> float:
         if param.attrib.get('Name') == 'PixelSize':
             return float(param.attrib.get('Value'))
     raise ValueError(f'The M species {speciesFile} has no PixelSize parameter')
+
+
+# FSC curves of an M species (<species>_fsc.star), in the order they are output:
+# the phase-randomization corrected curve first, which M takes the global resolution from
+M_FSC_COLUMNS = ['wrpFSCCorrected', 'wrpFSCMasked', 'wrpFSCUnmasked', 'wrpFSCRandomized']
+
+
+def readWarpSpeciesFsc(fscStarFile: str) -> Tuple[List[float], dict]:
+    """Read the FSC curves of an M species (<species>_fsc.star, written by
+    Species.CalculateResolutionAndFilter). Returns the spatial frequencies in 1/Å
+    and {column: values} for M_FSC_COLUMNS.
+
+    M writes wrpResolution in Å, starting with Infinity for the zero frequency;
+    Scipion's FSC objects take 1/Å."""
+    from emtable import Table
+    # No type guessing: emtable guesses from the first row (Infinity 1 1 1 1) and would
+    # read the FSC columns as integers
+    table = Table(fileName=fscStarFile, tableName='', guessType=False)
+    resolutionsA = table.getColumnValues('wrpResolution')
+    frequencies = [0.0 if math.isinf(float(r)) else 1.0 / float(r) for r in resolutionsA]
+    curves = {col: [float(v) for v in table.getColumnValues(col)] for col in M_FSC_COLUMNS}
+    return frequencies, curves

@@ -31,7 +31,7 @@ from collections import defaultdict
 from os.path import join, abspath, exists, basename, realpath
 import emtools.metadata
 from pwem.convert.headers import fixVolume
-from pwem.objects import VolumeMask
+from pwem.objects import VolumeMask, FSC
 from pyworkflow import BETA
 import pyworkflow.protocol.params as params
 from pyworkflow.object import Integer, Set, Float
@@ -49,11 +49,12 @@ from warp.constants import MTOOLS, TILTSERIES_SETTINGS, CREATE_POPULATION, CREAT
     MATCHING_TOMOGRAMS_STAR, OUTPUT_RELION_PARTICLES, TS_EXPORT_PARTICLES, PROCESSING_SPECIES_AVERAGE, \
     PROCESSING_SPECIES_HALF1, PROCESSING_SPECIES_HALF2, OUPUT_AVERAGE_SUBTOMOGRAM, PROCESSING_SPECIES_SPECIES, \
     PROCESSING_SPECIES_MASK, OUTPUT_MASK_SUBTOMOGRAM, SPECIES_FOLDER, OUTPUT_CTF_SERIES, TOMOSTAR_FOLDER, \
+    OUTPUT_FSCS, PROCESSING_SPECIES_FSC, \
     TILTIMAGES_FOLDER
 from warp.protocols.protocol_base_tomo import ProtWarpTomoBase
 from warp.utils import parseCtfXMLFile, extractGlobalResolution, modifyStarFileMultiTable, copyWarpSettings, \
     copyWarpTsXml, readWarpSettingsTomoDims, readWarpTsMoviePaths, readWarpTsGeometry, writeWarpTiltImages, \
-    getWarpTiltImageName, readWarpSettingsPixelSize, readWarpSpeciesPixelSize
+    getWarpTiltImageName, readWarpSettingsPixelSize, readWarpSpeciesPixelSize, readWarpSpeciesFsc, M_FSC_COLUMNS
 
 logger = logging.getLogger(__name__)
 PROCESSING_POPULATION = 'processing.population'
@@ -440,6 +441,7 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
             self.createOutputCTF(ts)
         self.createOutputAverage()
         self.createOutputMask()
+        self.createOutputFSC()
         if self.exportRelionParticles.get():
             self.createOutputParticles()
         else:
@@ -765,6 +767,30 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         self._defineOutputs(**{OUPUT_AVERAGE_SUBTOMOGRAM: vol})
         speciesFile = self._getProcessingSpeciesFile()
         self.globalResolution.set(extractGlobalResolution(speciesFile))
+
+    def createOutputFSC(self):
+        """Output M's FSC curves between the half-maps of the final species
+        (<species>_fsc.star), as a SetOfFSCs, like the RELION refine protocol does with
+        rlnGoldStandardFsc. One FSC per curve, labelled after M's column:
+        - FSCCorrected: the masked FSC corrected by high-resolution noise
+          substitution (FSC.GetCorrectedFSC); M takes the global resolution from it
+          (FSC = 0.143);
+        - FSCMasked, FSCUnmasked: with and without the soft mask;
+        - FSCRandomized: masked FSC of the half-maps with their phases randomized
+          beyond the frequency where the unmasked FSC drops below 0.8, i.e. the
+          correlation the mask itself adds."""
+        fscFile = join(self.getProcessingFolder(), PROCESSING_SPECIES_FSC)
+        if not exists(fscFile):
+            logger.warning(yellowStr(f'No FSC file found ({fscFile}): no FSC output.'))
+            return
+        frequencies, curves = readWarpSpeciesFsc(fscFile)
+        fscSet = self._createSetOfFSCs()
+        for column in M_FSC_COLUMNS:
+            fsc = FSC(objLabel=column[3:])  # Without the 'wrp' prefix
+            fsc.setData(frequencies, curves[column])
+            fscSet.append(fsc)
+        fscSet.write()
+        self._defineOutputs(**{OUTPUT_FSCS: fscSet})
 
     def createOutputMask(self):
         processingFolder = self.getProcessingFolder()
