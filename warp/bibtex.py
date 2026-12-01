@@ -39,6 +39,19 @@
 	journal = {Nature Methods}
 }
 
+@article{Tegunov2021,
+  doi = {https://dx.doi.org/10.1038/s41592-020-01054-7},
+  year = {2021},
+  month = {feb},
+  publisher = {Springer Science and Business Media {LLC}},
+  volume = {18},
+  number = {2},
+  pages = {186--193},
+  author = {Dimitry Tegunov and Liang Xue and Christian Dienemann and Patrick Cramer and Julia Mahamid},
+  title = {Multi-particle cryo-{EM} refinement with {M} visualizes ribosome-antibiotic complex at 3.5 Å in cells},
+  journal = {Nature Methods}
+}
+
 @article{Nickell2005,
   doi = {https://dx.doi.org/10.1016/j.jsb.2004.10.006},
   year = {2005},

@@ -66,6 +66,8 @@ WEIGHTS_PER_TILT = 2
 WEIGHTS_CHOICES = ['No', 'Per tilt-series', 'Per tilt, averaged over all series']
 WEIGHTS_ARGS = {WEIGHTS_PER_SERIES: '--resolve_items', WEIGHTS_PER_TILT: '--resolve_frames'}
 PROCESSING_POPULATION = 'processing.population'
+# Copy of the files MCore rewrites, taken before the refinement (refinementStep)
+PRE_REFINEMENT_FOLDER = 'pre_refinement'
 # checkSetupStep: M's first reconstruction may be at most this many times worse (in Å)
 # than the input half-maps. A wrong conversion (handedness, coordinates, volume size,
 # alignment) gives a much worse map or noise; a correct one gives about the same or better.
@@ -81,6 +83,7 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
 
     _label = 'M high resolution refinement'
     _devStatus = BETA
+    _references = ['Tegunov2021']
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -88,18 +91,26 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         # reconstruction with the imported geometry (MCore --iter 0), see checkSetupStep
         self.inputResolution = Float()
         self.setupResolution = Float()
+        # Global resolution (Å) of the refined species (createOutputAverage)
+        self.globalResolution = Float()
 
     # --------------------------- DEFINE param functions ----------------------
     def _defineParams(self, form):
         form.addSection(Message.LABEL_INPUT)
         form.addParam("inputFromMProtocol", params.BooleanParam, default=False,
-                      label="Input from M protocol ?",
-                      help='Select a M high resolution refinement protocol or an input data')
+                      label="Input from M protocol?",
+                      help='No: first M run, from a Warp export particles run and the RELION '
+                           'particles, reference and mask it exported.\n'
+                           'Yes: continue from a previous M run (a new refinement round). This '
+                           'run copies its Warp project, species included, and leaves it '
+                           'untouched. The previous run must have finished its refinement.')
 
         form.addParam("inputToMProtocol", params.PointerParam, default=None,
                       pointerClass="ProtWarpMHigResolutionRefinement",
                       label="M protocol",
-                      help='M high resolution refinement protocol',
+                      help='Previous M high resolution refinement run to continue from. It must '
+                           'have finished its refinement (it has the output map) and must not be '
+                           'running.',
                       condition='inputFromMProtocol')
 
         form.addParam('exportProt',
@@ -156,10 +167,11 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                            "and Zernike 3rd order. The resampled species is this run's copy, so "
                            "later continuations keep the new value.")
         form.addParam('diameter', params.IntParam, default=None,
+                      allowsNull=True,  # Required: checked in _validate, with a clear message
                       condition='not inputFromMProtocol',
                       important=True,
                       label='Molecule diameter (Å)',
-                      help=' Molecule diameter in Angstrom.')
+                      help='Molecule diameter in Angstrom.')
         form.addParam('symmetry', params.StringParam, default='C1',
                       condition='not inputFromMProtocol',
                       label='Symmetry',
@@ -178,10 +190,16 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                       label='Angpix resample',
                       help="Resample half-maps and masks to this pixel size.")
         form.addParam('lowpass', params.FloatParam, default=None,
+                      allowsNull=True,
                       expertLevel=params.LEVEL_ADVANCED,
                       condition='not inputFromMProtocol',
-                      label='Gaussian low-pass filter',
-                      help="Optional low-pass filter (in Å), applied to both half-maps")
+                      label='Gaussian low-pass filter (Å)',
+                      help="Optional low-pass filter (in Å), applied to both half-maps. Empty = "
+                           "none.\n\n"
+                           "The resolution create_species measures, which the setup check "
+                           "compares M's first reconstruction with, is taken after this filter: "
+                           "with a low-pass, the check compares with the filter's resolution "
+                           "instead of the half-maps' real one, and becomes less strict.")
         form.addParam('useDenoiser', params.BooleanParam, default=False,
                       expertLevel=params.LEVEL_ADVANCED,
                       condition='not inputFromMProtocol',
@@ -228,6 +246,7 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                       help="Refine defocus using a local search")
 
         form.addParam('ctf_defocusexhaustive', params.BooleanParam, default=True,
+                      condition='ctf_defocus',
                       label='Refine defocus more exhaustive',
                       help="Refine defocus using a more exhaustive grid search in the first "
                            "sub-iteration; only works in combination with ctf_defocus")
@@ -316,12 +335,11 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         form.addParallelSection(threads=1, mpi=0)
         form.addHidden(GPU_LIST, params.StringParam, default='0',
                        label='Choose GPU IDs:', validators=[params.NonEmpty],
-                       help='Space-separated list of GPU IDs to use for processing. '
-                            'Default: all GPUs in the system For example: "0 1 5"')
+                       help='Space-separated list of GPU IDs to use for processing, e.g. "0 1 5". '
+                            'Default: 0.')
 
     # --------------------------- INSERT steps functions ----------------------
     def _insertAllSteps(self):
-        self.globalResolution = Float()
         # Volume the particles were placed in by the export, in tilt-series pixels. M
         # takes it from the settings copied from the export (prepareProjectStep).
         x, y, z = readWarpSettingsTomoDims(self._getExportProt()._getTiltSeriesSettingsFn())
@@ -471,6 +489,11 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         self._store(self.setupResolution)
         logger.info(cyanStr(f">>> Global resolution: input half-maps {inRes:.2f} Å, "
                             f"M reconstruction with the imported geometry {setupRes:.2f} Å"))
+        if self.lowpass.get() is not None:
+            logger.warning(yellowStr(f"The input half-maps were low-pass filtered at "
+                                     f"{self.lowpass.get():g} Å (Gaussian low-pass filter): their "
+                                     f"resolution above is the filter's, so this check is less "
+                                     f"strict than without the filter."))
         if setupRes > SETUP_RESOLUTION_TOLERANCE * inRes:
             raise Exception(f"M's reconstruction with the imported geometry is at {setupRes:.2f} Å, "
                             f"much worse than the input half-maps ({inRes:.2f} Å; tolerance "
@@ -577,13 +600,34 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                             f'{newSamples} temporal samples, {samples} were requested.')
 
     def refinementStep(self):
+        """Run MCore. MCore saves the refined tilt-series (XMLs and source) before it
+        reconstructs and saves the species: a refinement that fails in between leaves
+        the series of the new round with the species of the previous one. So that a
+        Continue of this step refines the same project as the first attempt, the files
+        MCore rewrites are backed up before the first attempt and restored before any
+        later one. The species maps are not backed up (they are large): MCore writes
+        them together with the species file, at the very end."""
+        backupDir = self._getPreRefinementDir()
+        if exists(backupDir):
+            logger.info(cyanStr(">>> Restoring the project as it was before the previous "
+                                "refinement attempt..."))
+            for name, folder in self._getPreRefinementFiles():
+                copyFile(join(backupDir, name), join(folder, name))
+        else:
+            makePath(backupDir)
+            for name, folder in self._getPreRefinementFiles():
+                copyFile(join(folder, name), join(backupDir, name))
         logger.info(cyanStr(">>> Running refinement with M..."))
         self.refinement(self._getPopulationPath())
 
     def createOutputStep(self):
         logger.info(cyanStr(">>> Creating the outputs..."))
+        # On a Continue of this step, the CTF series already output are kept
+        ctfSet = getattr(self, OUTPUT_CTF_SERIES, None)
+        doneTsIds = set(ctfSet.getTSIds()) if ctfSet is not None else set()
         for ts in self._getInTsSet().iterItems(iterate=False):
-            self.createOutputCTF(ts)
+            if ts.getTsId() not in doneTsIds:
+                self.createOutputCTF(ts)
         self.createOutputAverage()
         self.createOutputMask()
         self.createOutputFSC()
@@ -599,6 +643,22 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
 
     def _getProcessingPopulation(self) -> str:
         return join(self._getPopulationPath(), PROCESSING_POPULATION)
+
+    def _getPreRefinementDir(self) -> str:
+        return self._getExtraPath(PRE_REFINEMENT_FOLDER)
+
+    def _getPreRefinementFiles(self):
+        """(file name, folder) of the files MCore rewrites when it saves a refinement:
+        the tilt-series XMLs and the source, the species file and its particles."""
+        tsDir = self._getTiltSeriesDir()
+        files = [(basename(f), tsDir) for f in sorted(glob.glob(join(tsDir, '*.xml')) +
+                                                      glob.glob(join(tsDir, '*.source')))]
+        speciesFolder = self.getProcessingFolder()
+        if speciesFolder:
+            files += [(name, speciesFolder) for name in (PROCESSING_SPECIES_SPECIES,
+                                                         PROCESSING_SPECIES_PARTICLES)
+                      if exists(join(speciesFolder, name))]
+        return files
 
     def _getWeightsFscDir(self, populationPath: str = None) -> str:
         """Folder where MCore leaves the per-series FSCs EstimateWeights reads."""
@@ -616,12 +676,18 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
             raise Exception(f'No M species file found ({speciesFile or "no species folder"}).')
         return speciesFile
 
-    def _getExportProt(self):
-        """Export particles run of the first M run of the chain."""
+    def _getFirstMRun(self):
+        """First M run of the chain of continuations, or None if a run of the chain is
+        missing (e.g. deleted)."""
         prot = self
-        while prot.inputFromMProtocol.get():
+        while prot is not None and prot.inputFromMProtocol.get():
             prot = prot.inputToMProtocol.get()
-        return prot.exportProt.get()
+        return prot
+
+    def _getExportProt(self):
+        """Export particles run of the first M run of the chain (None if missing)."""
+        firstRun = self._getFirstMRun()
+        return firstRun.exportProt.get() if firstRun is not None else None
 
     def _getInTsSetPointer(self):
         return self._getExportProt().inTsSet
@@ -677,10 +743,7 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         coordinates are the ones every run's output particles refer to. The previous
         run's RelionParticles output can't be used: it doesn't exist if that run didn't
         export the particles (exportRelionParticles = No)."""
-        prot = self
-        while prot.inputFromMProtocol.get():
-            prot = prot.inputToMProtocol.get()
-        return prot.inReParticles.get()
+        return self._getFirstMRun().inReParticles.get()
 
     def refinement(self, populationPath):
         msg = ">>>Refinement with 2D Image Warp: \n"
@@ -711,7 +774,7 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
             msg += "* Refine defocus using a local search\n"
             cmd.append("--ctf_defocus")
 
-        if self.ctf_defocusexhaustive.get():
+        if self.ctf_defocus.get() and self.ctf_defocusexhaustive.get():
             msg += ("* Refine defocus using a more exhaustive grid search in the first "
                     "sub-iteration; only works in combination with ctf_defocus\n")
             cmd.append("--ctf_defocusexhaustive")
@@ -762,7 +825,6 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
 
         if not processingFolder:
             raise FileNotFoundError(f"No folder found matching the pattern: {MATCHING_PROCESSING_SPECIES_PATTERN}")
-            # Use the first matching folder (you can modify this logic if needed)
 
         particlesPath = join(processingFolder, PROCESSING_SPECIES_PARTICLES)
         sourceTable = emtools.metadata.StarFile(particlesPath).getTable('')
@@ -858,17 +920,17 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
     def exportParticles(self):
         logger.info(cyanStr(">>> Exporting particles..."))
         settingFile = self._getExtraPath(TILTSERIES_SETTINGS)
-        matchinFolder = self._getExtraPath(MATCHING_FOLDER)
+        matchingFolder = self._getExtraPath(MATCHING_FOLDER)
         output = self._getExtraPath(RELION_FOLDER)
         makePath(output)
-        boxSixe = self.AverageSubTomogram.getDim()[0]
+        boxSize = self.AverageSubTomogram.getDim()[0]
         cmd = [
             f"--settings {abspath(settingFile)}",
-            f"--input_directory {matchinFolder}",
+            f"--input_directory {matchingFolder}",
             "--input_pattern *.star",
             f"--output_star {join(output, 'matching.star')}",
             f"--output_angpix {self._getSpeciesPixelSize()}",
-            f"--box {boxSixe}",
+            f"--box {boxSize}",
             # From the species: in a continuation run the form's diameter is not used
             f"--diameter {readWarpSpeciesDiameter(self._getProcessingSpeciesFile()):g}",
             "--relative_output_paths",
@@ -904,8 +966,7 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         vol.setSamplingRate(sr)
         vol.setHalfMaps([half1, half2])
         self._defineOutputs(**{OUPUT_AVERAGE_SUBTOMOGRAM: vol})
-        speciesFile = self._getProcessingSpeciesFile()
-        self.globalResolution.set(extractGlobalResolution(speciesFile))
+        self.globalResolution.set(self._readSpeciesResolution())
 
     def createOutputFSC(self):
         """Output M's FSC curves between the half-maps of the final species
@@ -963,17 +1024,13 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
             raise Exception(f'Unable to read the global resolution of the species ({speciesFile}).')
         return float(resolution)
 
-    def getProcessingFolder(self):
-        # Return the first matching folder (you can modify this logic if needed)
-        matchingFolder = ''
-        mFolder = self._getPopulationPath()
-        speciesFolder = join(mFolder, SPECIES_FOLDER)
-        if exists(speciesFolder):
-            # Search for folder matching the pattern "processing_especies_*"
-            folderPattern = join(speciesFolder, MATCHING_PROCESSING_SPECIES_PATTERN)
-            matchingFolder = glob.glob(folderPattern)
-            matchingFolder = matchingFolder[0]
-        return matchingFolder
+    def getProcessingFolder(self) -> str:
+        """Folder of the species (m/species/processing_species_<id>), or '' if there is
+        none yet. The population has a single species; createSpeciesStep removes the
+        folders of failed attempts."""
+        folders = sorted(glob.glob(join(self._getPopulationPath(), SPECIES_FOLDER,
+                                        MATCHING_PROCESSING_SPECIES_PATTERN)))
+        return folders[0] if folders else ''
 
     def createOutputCTF(self, ts):
         tsId = ts.getTsId()
@@ -1064,7 +1121,8 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
           staging and logs at each start), except the per-series FSCs in
           refinement_temp/<source>/ (about 1.5 MB per series), which EstimateWeights
           reads in a continuation run;
-        - warp_tiltseries/tasks/: the work queue of ts_export_particles.
+        - warp_tiltseries/tasks/: the work queue of ts_export_particles;
+        - pre_refinement/: the backup refinementStep restores on a Continue.
         Kept: the population, source, XMLs, species files and tilt images (needed to
         continue in M), and the exported particles (the RelionParticles output)."""
         refinementTemp = join(self._getPopulationPath(), M_REFINEMENT_TEMP)
@@ -1073,7 +1131,8 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         toClean = [path for path in glob.glob(join(refinementTemp, '*')) if path != fscDir]
         toClean += [path for path in glob.glob(join(fscDir, '*')) if path not in keep]
         toClean += [join(self._getTiltSeriesDir(), 'tasks'),
-                    join(self._getTiltSeriesDir(), 'versions')]
+                    join(self._getTiltSeriesDir(), 'versions'),
+                    self._getPreRefinementDir()]
         speciesFolder = self.getProcessingFolder()
         if speciesFolder:
             toClean.append(join(speciesFolder, 'versions'))
@@ -1100,6 +1159,10 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         errors = []
         if self.inputFromMProtocol.get():
             return self._validatePreviousMRun()
+        diameter = self.diameter.get()
+        if diameter is None or diameter <= 0:
+            errors.append('Molecule diameter (Å): a positive diameter is required.')
+        errors += self._validateMask()
         exportProt = self.exportProt.get()
         if exportProt is None:
             return errors  # Already reported by Scipion's input validation
@@ -1109,11 +1172,35 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
             errors.append('The Warp export particles run has no tilt-series prepared for Warp.')
         return errors
 
+    def _validateMask(self):
+        """create_species takes a single pixel size (--angpix, the reference's) for the
+        half-maps and the mask, and needs them on the same grid."""
+        reference = self.averageSubtomogram.get()
+        mask = self.refMask.get()
+        if reference is None or mask is None:
+            return []  # Already reported by Scipion's input validation
+        errors = []
+        refSr, maskSr = reference.getSamplingRate(), mask.getSamplingRate()
+        if abs(refSr - maskSr) > 0.01 * refSr:
+            errors.append(f'The mask pixel size ({maskSr:.3f} Å) differs from the reference '
+                          f'volume one ({refSr:.3f} Å). M reads both at the reference pixel size: '
+                          f'resample the mask to it.')
+        refDims, maskDims = reference.getDim(), mask.getDim()
+        if refDims != maskDims:
+            errors.append(f'The mask dimensions {maskDims} differ from the reference volume '
+                          f'ones {refDims}: M needs both on the same grid.')
+        return errors
+
     def _validatePreviousMRun(self):
         """A continuation run copies the previous run's Warp project (prepareMDataStep)
         and reads the volume size from the export run of the chain (_insertAllSteps):
-        check that both are there. The previous run need not have finished: one that
-        failed after the refinement (e.g. in the outputs) has a usable project."""
+        check that both are there and consistent. The previous run must not be running
+        (its project would be copied while MCore rewrites it), and must have finished
+        its refinement: MCore saves the refined tilt-series before the species, so a
+        run that failed inside MCore has the series of the new round with the species
+        of the previous one. Having the output map (created right after the refinement)
+        is the sign of a finished refinement; a run that failed later (e.g. in the RELION
+        export) has a usable project."""
         errors = []
         samples = self.resampleTemporalSamples.get()
         if samples is not None and samples < 1:
@@ -1122,6 +1209,10 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         if prevProt is None:
             return errors  # Already reported by Scipion's input validation
         prevName = prevProt.getRunName()
+        if prevProt.isActive():
+            errors.append(f'The previous M run ({prevName}) is still running: wait until it '
+                          f'finishes.')
+            return errors
         if not exists(prevProt._getProcessingPopulation()):
             errors.append(f'The previous M run ({prevName}) has no M population '
                           f'({PROCESSING_POPULATION}): it did not get to create it.')
@@ -1129,12 +1220,21 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                 not exists(join(prevProt.getProcessingFolder(), PROCESSING_SPECIES_SPECIES)):
             errors.append(f'The previous M run ({prevName}) has no M species: it did not get '
                           f'to create it.')
+        elif getattr(prevProt, OUPUT_AVERAGE_SUBTOMOGRAM, None) is None:
+            errors.append(f'The previous M run ({prevName}) did not finish its refinement (it has '
+                          f'no output map). If MCore failed, its project mixes the tilt-series of '
+                          f'the new round with the species of the previous one: continue that run '
+                          f'(it restores its project before refining again) or continue from an '
+                          f'earlier run.')
         if self.estimateWeights.get() != WEIGHTS_NO and \
                 not glob.glob(join(self._getWeightsFscDir(prevProt._getPopulationPath()), '*_fsc.mrc')):
             errors.append(f'Estimate weights: the previous M run ({prevName}) has no per-series '
                           f'FSC files ({M_REFINEMENT_TEMP}/{M_SOURCE_NAME}/*_fsc.mrc). They are '
                           'written by a refinement and kept after the run since this plugin '
                           'version; runs cleaned by an earlier version no longer have them.')
+        if self._getFirstMRun() is None:
+            errors.append('A run of the chain of M runs this one continues from is missing.')
+            return errors
         exportProt = self._getExportProt()
         if exportProt is None or not exists(exportProt._getTiltSeriesSettingsFn()):
             errors.append('The Warp export particles run of the first M run of the chain is '
@@ -1154,6 +1254,21 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         if self.inputFromMProtocol.get() and self.resampleTemporalSamples.get():
             summary.append(f"* Particle trajectories resampled to "
                            f"{self.resampleTemporalSamples.get()} temporal samples")
-        if hasattr(self, 'globalResolution') and self.globalResolution.get() is not None:
-            summary.append("* Global Resolution: %s Å" % self.globalResolution.get())
+        if self.globalResolution.get() is not None:
+            summary.append(f"* Global resolution: {self.globalResolution.get():.2f} Å")
         return summary
+
+    def _methods(self):
+        methods = []
+        if self.globalResolution.get() is None:
+            return methods
+        if self.inputFromMProtocol.get():
+            methods.append(f"The particles were further refined in M [Tegunov2021], continuing "
+                           f"from the previous M run {self.inputToMProtocol.get().getRunName()}.")
+        else:
+            methods.append("The particles were refined in M [Tegunov2021] (multi-particle "
+                           "refinement of the tilt-series geometry, the CTF and the particle "
+                           "poses).")
+        methods.append(f"The final map has a global resolution of "
+                       f"{self.globalResolution.get():.2f} Å (FSC = 0.143).")
+        return methods
