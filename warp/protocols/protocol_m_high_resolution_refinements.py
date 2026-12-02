@@ -409,6 +409,29 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         logger.info(cyanStr(">>> Writing the input particles..."))
         writer = convert50_tomo.Writer()
         writer.pseudoSubtomograms2Star(self.getInputSetOfReParticles(), self._getExtraPath(), isWarp=True)
+        self._checkParticleOrientations(self._getExtraPath('inParticles.star'))
+
+    @staticmethod
+    def _checkParticleOrientations(starFile: str):
+        """Fail early if no particle has an orientation. M can't refine from identity poses,
+        and without this check it only shows up as a bad resolution in checkSetupStep, after
+        a full reconstruction. It happens when the coordinates given to the Warp export lost
+        the refined angles, e.g. coordinates extracted with the generic 'extract 3D
+        coordinates' protocol from RELION 5 particles whose refined angles are not stored in
+        their transformation matrix."""
+        angleCols = ('rlnAngleRot', 'rlnAngleTilt', 'rlnAnglePsi',
+                     'rlnTomoSubtomogramRot', 'rlnTomoSubtomogramTilt', 'rlnTomoSubtomogramPsi')
+        table = emtools.metadata.StarFile(starFile).getTable('particles')
+        cols = [c for c in angleCols if c in table.getColumnNames()]
+        for row in table:
+            if any(abs(float(getattr(row, c))) > 1e-3 for c in cols):
+                return
+        raise Exception('None of the input particles has an orientation (all the Euler angles '
+                        'are 0), so M cannot reconstruct the reference from them. The '
+                        'coordinates given to the Warp export particles run most likely lost '
+                        'the refined angles: for RELION 5 particles, get them with reliontomo\'s '
+                        '"export 3D coordinates from Relion particles" rather than the generic '
+                        '"extract 3D coordinates" protocol.')
 
     def createPopulationStep(self):
         logger.info(cyanStr(">>> Creating population..."))
