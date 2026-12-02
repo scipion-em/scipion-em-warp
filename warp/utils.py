@@ -336,7 +336,8 @@ def writeCtfXml(xmlPath: str,
     CTF metadata, replacing the WarpTools ts_ctf estimation step.
 
     Only the elements that ts_export_particles / ts_import_alignments / M actually
-    read are written: the AreAnglesInverted flag, the <CTF> parameter block and the
+    read are written: the AreAnglesInverted flag, an <OptionsCTF> block (its presence is
+    what marks the series as CTF-processed), the <CTF> parameter block and the
     four per-tilt CTF grids (defocus mean, delta, angle, phase). Everything else Warp
     default-initialises, reads from the .tomostar, or fills in during
     ts_import_alignments (which re-serialises this file to the full schema).
@@ -380,6 +381,19 @@ def writeCtfXml(xmlPath: str,
         'AreAnglesInverted': 'True' if areAnglesInverted else 'False',
         'ImageDimensionsAngstrom': f'{nx * apix}, {ny * apix}',
     })
+    # <OptionsCTF> records the settings ts_ctf ran with. Its values are not used
+    # downstream, but ts_export_particles skips any series that has no such element
+    # ("No CTF metadata found for ..."), so it has to be there. Parameters left out
+    # take Warp's defaults.
+    optionsCtfEl = eTree.SubElement(root, 'OptionsCTF')
+    for name, value in (('PixelSize', apix),
+                        ('BinTimes', 0),
+                        ('Voltage', int(round(voltage))),  # an int in Warp
+                        ('Cs', cs),
+                        ('Amplitude', amplitude),
+                        ('DoPhase', False)):
+        eTree.SubElement(optionsCtfEl, 'Param', {'Name': name, 'Value': str(value)})
+
     ctfEl = eTree.SubElement(root, 'CTF')
 
     def _param(name, value):
