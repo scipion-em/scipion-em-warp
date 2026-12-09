@@ -200,6 +200,20 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                            "compares M's first reconstruction with, is taken after this filter: "
                            "with a low-pass, the check compares with the filter's resolution "
                            "instead of the half-maps' real one, and becomes less strict.")
+        form.addParam('stopOnBadSetup', params.BooleanParam, default=True,
+                      expertLevel=params.LEVEL_ADVANCED,
+                      condition='not inputFromMProtocol',
+                      label='Stop if the setup check fails?',
+                      help="Before refining, M reconstructs the species with the imported geometry "
+                           "(MCore --iter 0) and compares it with the input half-maps. If it is "
+                           f"more than {SETUP_RESOLUTION_TOLERANCE}x worse, the most likely cause is "
+                           "a wrong conversion (handedness, coordinates, volume size, alignment) "
+                           "and, if Yes, the protocol stops.\n\n"
+                           "Set No to only warn and go on refining when the input half-maps were "
+                           "obtained with a geometry that M can't import, so its first "
+                           "reconstruction is expected to be worse: e.g. Relion particles after "
+                           "the Bayesian polishing, whose per-particle trajectories are not "
+                           "transferred to M. M then refines the geometry from the one imported.")
         form.addParam('useDenoiser', params.BooleanParam, default=False,
                       expertLevel=params.LEVEL_ADVANCED,
                       condition='not inputFromMProtocol',
@@ -518,12 +532,16 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                                      f"resolution above is the filter's, so this check is less "
                                      f"strict than without the filter."))
         if setupRes > SETUP_RESOLUTION_TOLERANCE * inRes:
-            raise Exception(f"M's reconstruction with the imported geometry is at {setupRes:.2f} Å, "
-                            f"much worse than the input half-maps ({inRes:.2f} Å; tolerance "
-                            f"{SETUP_RESOLUTION_TOLERANCE}x). The particles are most likely not where "
-                            f"M extracts them: check the defocus handedness and the Z inversion "
-                            f"options of the export run, its volume size, and the tilt-series "
-                            f"alignment. The refinement was not started.")
+            msg = (f"M's reconstruction with the imported geometry is at {setupRes:.2f} Å, "
+                   f"much worse than the input half-maps ({inRes:.2f} Å; tolerance "
+                   f"{SETUP_RESOLUTION_TOLERANCE}x). The particles are most likely not where "
+                   f"M extracts them: check the defocus handedness and the Z inversion "
+                   f"options of the export run, its volume size, and the tilt-series "
+                   f"alignment.")
+            if self.stopOnBadSetup.get():
+                raise Exception(f"{msg} The refinement was not started.")
+            logger.warning(yellowStr(f"{msg} Going on anyway, as requested (Stop if the setup "
+                                     f"check fails? = No)."))
 
     def prepareMDataStep(self):
         """Continue from the previous M run: copy its Warp project so that this run
@@ -1271,6 +1289,10 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         if self.setupResolution.get() is not None:
             summary.append(f"* Resolution with the imported geometry (before refining): "
                            f"{self.setupResolution.get():.2f} Å")
+            if (self.inputResolution.get() is not None and
+                    self.setupResolution.get() > SETUP_RESOLUTION_TOLERANCE * self.inputResolution.get()):
+                summary.append(f"* *Warning*: more than {SETUP_RESOLUTION_TOLERANCE}x worse than the "
+                               f"input half-maps; the refinement went on as requested.")
         if self.inputFromMProtocol.get() and self.estimateWeights.get() != WEIGHTS_NO:
             summary.append(f"* Weights estimated before refining: "
                            f"{WEIGHTS_CHOICES[self.estimateWeights.get()].lower()}")
