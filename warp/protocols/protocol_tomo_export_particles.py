@@ -23,12 +23,14 @@
 # *  e-mail address 'scipion@cnb.csic.es'
 # *
 # ******************************************************************************
+import json
 import logging
 import math
+from collections import Counter
 import traceback
 from enum import Enum
 from glob import glob
-from os.path import join, exists
+from os.path import join, exists, basename
 from typing import Set, List, Optional, Tuple
 import numpy as np
 from emtable import Table
@@ -58,6 +60,10 @@ HAND_POSITIVE = 1
 HAND_NEGATIVE = -1
 # defocusHand EnumParam index -> handedness value
 HAND_CHOICES = (HAND_NEGATIVE, HAND_POSITIVE)
+# Per-item results that WarpTools writes in its processing folder (BaseCommand /
+# DistributedOptions): one entry per tilt-series, with "Path" = <tsId>.tomostar.
+WARP_PROCESSED_ITEMS = 'processed_items.json'
+WARP_FAILED_ITEMS = 'failed_items.json'
 
 
 class outputObjects(Enum):
@@ -75,6 +81,7 @@ class ProtWarpExportParticles(ProtWarpTomoBase):
     _label = 'Export particles'
     _devStatus = BETA
     _possibleOutputs = outputObjects
+    _references = ['Tegunov2019']
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -105,23 +112,28 @@ class ProtWarpExportParticles(ProtWarpTomoBase):
                       help='CTF estimation for the set of tilt-series.')
 
         form.addSection(label='Reconstruct')
+        # allowsNull: an empty value is reported by _validate with a clear message,
+        # instead of pyworkflow's generic "should be a float/integer" on top of it.
         form.addParam('output_angpix', FloatParam,
-                      label='Output pixel size',
+                      label='Output pixel size (Å)',
                       important=True,
-                      default=None,
-                      help='Pixel size at which to export particles')
+                      default=None, allowsNull=True,
+                      help='Pixel size at which the particles are exported. It can\'t be '
+                           'smaller than the tilt-series pixel size.')
 
         form.addParam('box', IntParam,
-                      label='Output box size',
+                      label='Output box size (px)',
                       important=True,
-                      default=None,
-                      help='Output has this many pixels/voxels on each side')
+                      default=None, allowsNull=True,
+                      help='Size of each exported particle image, in pixels of the output '
+                           'pixel size. It must be even.')
 
         form.addParam('diameter', IntParam,
                       label='Particles diameter (Å)',
                       important=True,
-                      default=None,
-                      help='Particle diameter in angstroms')
+                      default=None, allowsNull=True,
+                      help='Particle diameter in Å. It is also the size of the projected 2D '
+                           'coordinates, if generated.')
 
         form.addParam('nTilts', IntParam,
                       label='Number of tilts per particle',
@@ -132,7 +144,7 @@ class ProtWarpExportParticles(ProtWarpTomoBase):
                            'use all tilts (WarpTools --n_tilts).')
         form.addParam('maxMissingTilts', IntParam,
                       label='Max. missing tilts',
-                      default=5,
+                      default=5, allowsNull=True,
                       expertLevel=LEVEL_ADVANCED,
                       help='Particles not visible in more than this number of tilts are excluded '
                            '(WarpTools --max_missing_tilts; only applies to 2D particle series, '
@@ -401,7 +413,7 @@ class ProtWarpExportParticles(ProtWarpTomoBase):
             f"--alignment_angpix {self._getInTsSet().getSamplingRate()}",
         ]
 
-        self.runProgram(WARP_TOOLS, TS_IMPORT_ALIGNMENTS, args)
+        self._runWarpPerSeries(TS_IMPORT_ALIGNMENTS, args)
 
     def exportParticlesStep(self):
         logger.info(cyanStr(">>> Exporting particles..."))
@@ -412,8 +424,8 @@ class ProtWarpExportParticles(ProtWarpTomoBase):
         cmd_parts = [
             f"--settings {settingsFile}",
             f"--input_directory {particlesDir}",
-            "--input_pattern *.star",
-            f"--output_star {join(output, 'matching.star')}",
+            "--input_pattern '*.star'",  # Quoted, so the shell doesn't expand it
+            f"--output_star {join(output, MATCHING_PARTICLES_STAR)}",
             f"--output_angpix {self.output_angpix.get()}",
             f"--box {self.box.get()}",
             f"--diameter {self.diameter.get()}",
@@ -438,8 +450,12 @@ class ProtWarpExportParticles(ProtWarpTomoBase):
         if self.dontPremultiply.get():
             cmd_parts.append("--dont_premultiply")
 
-        cmd_parts.append(f"--perdevice {self.numberOfThreads.get()}")
-        self.runProgram(WARP_TOOLS, TS_EXPORT_PARTICLES, cmd_parts, useGpu=True)
+        # Threads = export workers per GPU, spread round-robin over the GPUs by runProgram
+        self._runWarpPerSeries(TS_EXPORT_PARTICLES, cmd_parts, useGpu=True,
+                               perDevice=self.numberOfThreads.get())
+        if not exists(join(output, MATCHING_PARTICLES_STAR)):
+            raise Exception(f'{TS_EXPORT_PARTICLES} wrote no particles STAR file. Check the '
+                            f'logs run.stdout and run.stderr.')
 
     def createOutputStep(self):
         logger.info(cyanStr(">>> Creating the outputs..."))
@@ -473,6 +489,7 @@ class ProtWarpExportParticles(ProtWarpTomoBase):
         if psubtomoSet.getSize() == 0:
             raise Exception('Warp exported no particles. Please check the logs run.stdout '
                             'and run.stderr.')
+        self._logParticleCounts(coordSet, relionFolder)
         outDict = {outputObjects.relionParticles.name: psubtomoSet}
         landmarkModels = self._createProjected2DCoordinates() if self.genProjCoords.get() else None
         if landmarkModels is not None:
@@ -545,11 +562,27 @@ class ProtWarpExportParticles(ProtWarpTomoBase):
         return warnings
 
     def _summary(self):
+        summary = []
         hand = self._getDefocusHand()
-        if hand is None:
+        if hand is not None:
+            source = 'set manually' if self.setHandManually.get() else 'read from the input tilt series'
+            summary.append(f'Defocus handedness: {hand:+d} ({source}).')
+        particles = getattr(self, outputObjects.relionParticles.name, None)
+        if particles is not None:
+            summary.append(f'Exported particles: {particles.getSize()} (out of '
+                           f'{self._getInCoords().getSize()} coordinates), as 2D particle '
+                           f'series of {self.box.get()} px at {self.output_angpix.get()} Å/px.')
+        return summary
+
+    def _methods(self):
+        particles = getattr(self, outputObjects.relionParticles.name, None)
+        if particles is None:
             return []
-        source = 'set manually' if self.setHandManually.get() else 'read from the input tilt series'
-        return [f'Defocus handedness: {hand:+d} ({source}).']
+        return [f'{particles.getSize()} particles were exported with WarpTools '
+                f'ts_export_particles [Tegunov2019] as 2D particle series (box of '
+                f'{self.box.get()} px, {self.output_angpix.get()} Å/px, particle diameter '
+                f'{self.diameter.get()} Å), using the tilt-series alignment and CTF '
+                f'estimated in Scipion.']
 
     # --------------------------- UTILS functions -----------------------------
     def _getStoredDefocusHand(self) -> Optional[int]:
@@ -576,8 +609,84 @@ class ProtWarpExportParticles(ProtWarpTomoBase):
         default CTF values, silently). Removing its .tomostar keeps it out of Warp."""
         logger.error(redStr(f'tsId = {tsId} -> {msg}. Skipping... '))
         logger.error(traceback.format_exc())
-        self.failedTsIds.append(tsId)
+        if tsId not in self.failedTsIds:
+            self.failedTsIds.append(tsId)
         cleanPath(self._getOutTsStarFile(tsId))
+
+    def _runWarpPerSeries(self, algorithm: str, args: List[str], useGpu: bool = False,
+                          perDevice: int = 1):
+        """Run a WarpTools command that processes the series one by one, and tolerate
+        the failure of some of them.
+
+        Since v2.0.0dev41 (8893213) WarpTools exits with an error if any series fails,
+        even though it processes and writes the results of the others. That would stop
+        the protocol and lose every series. So, on an error, Warp's lists of processed
+        and failed items are read: if some series were processed, the failed ones are
+        excluded from the rest of the run (_markFailed) and the run goes on. With no
+        processed series, or no list of failed ones (the command failed for another
+        reason), the error is raised. The lists are removed first, so a list from an
+        earlier command (they share the processing folder) isn't taken for this one's."""
+        processedFn = join(self._getTiltSeriesDir(), WARP_PROCESSED_ITEMS)
+        failedFn = join(self._getTiltSeriesDir(), WARP_FAILED_ITEMS)
+        cleanPath(processedFn, failedFn)
+        try:
+            self.runProgram(WARP_TOOLS, algorithm, args, useGpu=useGpu, perDevice=perDevice)
+        except Exception:
+            failed = self._readWarpItems(failedFn)
+            processed = self._readWarpItems(processedFn)
+            if not failed or not processed:
+                raise
+            logger.warning(yellowStr(f'{algorithm} failed for {len(failed)} tilt-series and '
+                                     f'processed {len(processed)}. The failed ones are '
+                                     f'excluded; see the Warp logs in '
+                                     f'{join(self._getTiltSeriesDir(), "logs")}.'))
+            for tsId in sorted(failed):
+                self._markFailed(tsId, f'{algorithm} failed for this tilt-series')
+                # Not exported, so it must not be projected either
+                cleanPath(join(self._getParticlesFolder(), f'{tsId}.star'))
+
+    @staticmethod
+    def _readWarpItems(jsonFile: str) -> Set[str]:
+        """tsIds listed in a WarpTools processed/failed items file (empty if absent)."""
+        if not exists(jsonFile):
+            return set()
+        try:
+            with open(jsonFile) as f:
+                items = json.load(f)
+        except (OSError, ValueError):
+            return set()
+        tsIds = set()
+        for item in items:
+            name = basename(str(item.get('Path', '')))
+            if name.endswith(TOMOSTAR_EXT):
+                name = name[:-len(TOMOSTAR_EXT)]
+            if name:
+                tsIds.add(name)
+        return tsIds
+
+    def _logParticleCounts(self, coordSet: SetOfCoordinates3D, relionFolder: str):
+        """Log, per tilt-series, the input coordinates and the exported particles, and
+        warn about the series that ended with none (no coordinates, all removed by
+        --max_missing_tilts, or failed)."""
+        try:
+            table = Table(fileName=join(relionFolder, MATCHING_PARTICLES_STAR),
+                          tableName='particles')
+            # Warp writes rlnTomoName as <tsId>.tomostar
+            exported = Counter(str(row.rlnTomoName).removesuffix(TOMOSTAR_EXT) for row in table)
+            inCounts = Counter(coord.getTomoId() for coord in coordSet.iterItems())
+        except Exception as e:
+            logger.warning(yellowStr(f'The particle counts per tilt-series could not be '
+                                     f'computed: {e}'))
+            return
+        logger.info(cyanStr('>>> Particles per tilt-series (coordinates -> exported):'))
+        empty = []
+        for tsId in sorted(self.seriesDict):
+            nIn, nOut = inCounts.get(tsId, 0), exported.get(tsId, 0)
+            logger.info(f'    {tsId}: {nIn} -> {nOut}')
+            if nOut == 0:
+                empty.append(tsId)
+        if empty:
+            logger.warning(yellowStr(f'No particles were exported for: {", ".join(empty)}.'))
 
     def _getTomoDims(self) -> Tuple[int, int, int]:
         """Warp volume size (--tomo_dimensions), in tilt-series pixels.
@@ -656,11 +765,11 @@ class ProtWarpExportParticles(ProtWarpTomoBase):
         Warp extracts the particles from, in pixels of the original (non-aligned) tilt
         images. Returns None if no tilt series could be projected."""
         logger.info(cyanStr(">>> Generating the projected 2D coordinates..."))
-        coordSet = self._getInCoords()
         tsSRate = self._getInTsSet().getSamplingRate()
         # Same volume Warp places the particles in (createParticlesStarStep)
         volumeDimsAngst = np.array(self._getTomoDims(), dtype=float) * tsSRate
-        fiducialSize = int((coordSet.getBoxSize() * coordSet.getSamplingRate()) / 2)  # Radius in Å
+        # LandmarkModel size: diameter in Å. The coordinates' box size may be unset.
+        fiducialSize = self.diameter.get()
         landmarkModels = SetOfLandmarkModels.create(self.getPath(),
                                                     template='setOfLandmarks%s.sqlite',
                                                     suffix='Projected')
@@ -670,8 +779,11 @@ class ProtWarpExportParticles(ProtWarpTomoBase):
         for tsId, ts in self.seriesDict.items():
             xmlPath = join(self._getTiltSeriesDir(), f'{tsId}.xml')
             starFile = join(self._getParticlesFolder(), f'{tsId}.star')
-            # Failed, skipped and particle-less series have no particles .star (or no XML)
-            if tsId in self.failedTsIds or not exists(xmlPath) or not exists(starFile):
+            # Failed, skipped and particle-less series have no particles .star (or no XML).
+            # A failed series has no .tomostar either (_markFailed), also after a Continue,
+            # when failedTsIds is empty again.
+            if (tsId in self.failedTsIds or not exists(xmlPath) or not exists(starFile)
+                    or not exists(self._getOutTsStarFile(tsId))):
                 continue
             geom = readWarpTsGeometry(xmlPath)
             # Same tilts and order as the .tomostar Warp read (prepareTsDataStep)

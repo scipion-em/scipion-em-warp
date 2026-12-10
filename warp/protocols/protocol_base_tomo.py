@@ -140,25 +140,27 @@ class ProtWarpTomoBase(EMProtocol, ABC):
         (they run on the first one). Only they get the variable: it renumbers the GPUs from 0, which would
         make the explicit device IDs of the other programs wrong.
 
-        perDevice (MCore only) is the number of worker processes per GPU. MCore's
-        local provisioner fills every slot of a device before using the next one
-        (slots 0,0,0,0,1,1,...), so with fewer series than slots the workers pile up
-        on the first GPU and run out of memory, while the other GPUs stay idle. To
-        spread them, the GPU list is repeated perDevice times and MCore gets
-        --perdevice 1: the slots become 0,1,2,3,0,1,... and every GPU gets a worker
-        before any gets a second one. The total number of workers is the same."""
+        perDevice (MCore and WarpTools distributed commands) is the number of worker
+        processes per GPU. Their local provisioner (WarpLib LocalProvisioner) fills
+        every slot of a device before using the next one (slots 0,0,0,0,1,1,...), so
+        with fewer items than slots the workers pile up on the first GPU and can run
+        out of memory, while the other GPUs stay idle. To spread them, the GPU list is
+        repeated perDevice times and the program gets --perdevice 1: the slots become
+        0,1,2,3,0,1,... and every GPU gets a worker before any gets a second one. The
+        total number of workers is the same."""
         args = list(args)  # Don't modify the caller's list
         programCmd = Plugin.getProgram(program, algorithm)
         gpuList = self.getGpuList()
         if useGpu and gpuList:
+            roundRobin = ' '.join(map(str, list(gpuList) * max(1, int(perDevice))))
             if program == MCORE:
-                roundRobin = list(gpuList) * max(1, int(perDevice))
-                args.append(f"--devicelist {' '.join(map(str, roundRobin))}")
+                args.append(f"--devicelist {roundRobin}")
                 args.append("--perdevice 1")
             elif program in (MTOOLS, ESTIMATE_WEIGHTS):
                 programCmd = f"export CUDA_VISIBLE_DEVICES={','.join(map(str, gpuList))} && {programCmd}"
             elif algorithm in WARP_TOOLS_GPU_ALGORITHMS:
-                args.append(f"--device_list {' '.join(map(str, gpuList))}")
+                args.append(f"--device_list {roundRobin}")
+                args.append("--perdevice 1")
         if othersCmds:
             args.append(othersCmds)
         self.runJob(programCmd, ' '.join(map(str, args)), executable='/bin/bash')
@@ -169,7 +171,8 @@ class ProtWarpTomoBase(EMProtocol, ABC):
             f'--output {self._getTiltSeriesSettingsFn()}',
             f'--folder_processing {self.tsDir}',
             f'--folder_data {self.tsStarDir}',
-            f'--extension *{TOMOSTAR_EXT}',
+            # Quoted: the shell would expand the wildcard if the working directory had matches
+            f"--extension '*{TOMOSTAR_EXT}'",
             f'--angpix {self.samplingRate}',
             f'--exposure {self.exposure}',
             f'--tomo_dimensions {x}x{y}x{z}'

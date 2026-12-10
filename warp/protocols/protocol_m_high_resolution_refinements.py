@@ -927,7 +927,7 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         cmd = [
             f"--settings {abspath(settingFile)}",
             f"--input_directory {matchingFolder}",
-            "--input_pattern *.star",
+            "--input_pattern '*.star'",  # Quoted, so the shell doesn't expand it
             f"--output_star {join(output, 'matching.star')}",
             f"--output_angpix {self._getSpeciesPixelSize()}",
             f"--box {boxSize}",
