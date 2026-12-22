@@ -135,6 +135,15 @@ class ProtWarpMHigResolutionRefinement(ProtWarpBase):
                       help="Refine image warp with a grid of XxY dimensions. "
                            "Examples: leave blank = don't refine, '1x1', '6x4'")
 
+        form.addParam('refine_volumewarp', params.StringParam, default=None,
+                      allowsNull=True,
+                      label='Volume warp grid',
+                      help="Refine volume warp with a grid of XxYxZxT dimensions (tilt series "
+                           "only): the 3D deformation of the sample along the exposure, which the "
+                           "image warp can't model for particles overlapping in projection. T is "
+                           "the temporal resolution. Examples: leave blank = don't refine, "
+                           "'4x6x1x41', '8x8x2x10' (cellular sample in Tegunov et al. 2021)")
+
         form.addParam('refine_stageangles', params.BooleanParam, default=True,
                       label='Refine stage angles',
                       help="Refine stage angles (tilt series only)")
@@ -151,6 +160,16 @@ class ProtWarpMHigResolutionRefinement(ProtWarpBase):
                       label='Refine defocus more exhaustive',
                       help="Refine defocus using a more exhaustive grid search in the first "
                            "sub-iteration; only works in combination with ctf_defocus")
+
+        form.addParam('ctf_minresolution', params.FloatParam, default=None,
+                      allowsNull=True,
+                      expertLevel=params.LEVEL_ADVANCED,
+                      label='CTF refinement: minimum resolution (Å)',
+                      help="Use only species with at least this resolution for the CTF refinement. "
+                           "Empty = MCore default (8 Å).\n\n"
+                           "MCore ignores the CTF options silently (including the exhaustive "
+                           "defocus search) if the species has a worse resolution than this when "
+                           "the refinement starts, as is usual in the first M run.")
 
         form.addParam('ctf_phase', params.BooleanParam, default=False,
                       label='Refine phase shift',
@@ -339,6 +358,13 @@ class ProtWarpMHigResolutionRefinement(ProtWarpBase):
         if self.refine_imagewarp.get() is not None:
             msg += "* Refinement Image Warp \n"
             argsDict["--refine_imagewarp"] = self.refine_imagewarp.get()
+
+        if self.refine_volumewarp.get():  # None or empty: don't refine
+            msg += "* Refinement Volume Warp \n"
+            argsDict["--refine_volumewarp"] = self.refine_volumewarp.get()
+
+        if self.ctf_minresolution.get() is not None:
+            argsDict["--ctf_minresolution"] = self.ctf_minresolution.get()
 
         if self.refine_particles.get():
             msg += "* Refinement Particles Poses \n"
