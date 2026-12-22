@@ -615,8 +615,8 @@ class ProtWarpTSMotionCorr(ProtTomoBase, ProtTSMovieAlignBase):
                         index, defaultDefocusAngle
                     )
 
-                    defocusU = defocus + defocusDelta
-                    defocusV = defocus - defocusDelta
+                    defocusU = defocus + defocusDelta / 2
+                    defocusV = defocus - defocusDelta / 2
 
                     itemIndex = index + 1
 

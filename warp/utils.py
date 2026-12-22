@@ -263,7 +263,8 @@ def updateCtFXMLFile(xmlPath, ctfTomoSeries, ts):
         defocusV = ctf.getDefocusV() / 1e4
 
         defocusValues.append((defocusU + defocusV) / 2)
-        defocusDeltaValues.append((defocusU - defocusV) / 2)
+        # Warp's DefocusDelta is the full difference: U|V = Defocus +|- DefocusDelta / 2
+        defocusDeltaValues.append(defocusU - defocusV)
         defocusAngleValues.append(ctf.getDefocusAngle())
 
     def _updateGrid(gridName, values):
