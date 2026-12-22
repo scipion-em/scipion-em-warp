@@ -45,7 +45,7 @@ from warp.constants import MTOOLS, TILTSERIES_SETTINGS, CREATE_POPULATION, CREAT
     CREATE_SPECIES, MCORE, WARP_TOOLS, TILTSERIES_FOLDER, TOMOSTAR_EXT, \
     MATCHING_PROCESSING_SPECIES_PATTERN, PROCESSING_SPECIES_PARTICLES, MATCHING_FOLDER, RLN_COORDINATE_X, \
     RLN_COORDINATE_Y, RLN_COORDINATE_Z, RLN_ANGLE_ROT, RLN_ANGLE_TILT, RLN_ANGLE_PSI, RLN_RAMDOM_SUBSET, \
-    RLN_MICROGRAPH_NAME, RLN_SOURCE_HASH, RELION_FOLDER, OPTIMISATION_SET_STAR, MATCHING_PARTICLES_STAR, \
+    RLN_MICROGRAPH_NAME, RLN_SOURCE_HASH, RELION_FOLDER, MATCHING_PARTICLES_STAR, \
     MATCHING_TOMOGRAMS_STAR, OUTPUT_RELION_PARTICLES, TS_EXPORT_PARTICLES, PROCESSING_SPECIES_AVERAGE, \
     PROCESSING_SPECIES_HALF1, PROCESSING_SPECIES_HALF2, OUPUT_AVERAGE_SUBTOMOGRAM, PROCESSING_SPECIES_SPECIES, \
     PROCESSING_SPECIES_MASK, OUTPUT_MASK_SUBTOMOGRAM, SPECIES_FOLDER, OUTPUT_CTF_SERIES, TOMOSTAR_FOLDER, \
@@ -124,21 +124,32 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                            'the defocus handedness and the alignment. Its input tilt-series are '
                            'used to write the tilt images M reads.')
 
+        form.addParam('replaceSpecies', params.BooleanParam, default=False,
+                      condition='inputFromMProtocol',
+                      label='Replace the particles?',
+                      help="Yes: keep the tilt-series refined by the previous M run (warping, "
+                           "stage angles, CTF, weights) but replace its species with the particles, "
+                           "reference and mask introduced here. Use it to come back to M after "
+                           "classifying or refining in RELION the particles exported by that M run "
+                           "(or by a later one that didn't refine the tilt-series).\n\n"
+                           "Their half-sets (rlnRandomSubset) must be the ones of the exported "
+                           "particles, and the reference must have been reconstructed with them.")
+
         form.addParam('inReParticles', params.PointerParam,
-                      condition='not inputFromMProtocol',
+                      condition='not inputFromMProtocol or replaceSpecies',
                       pointerClass='RelionSetOfPseudoSubtomograms',
                       label='Relion pseudosubtomograms',
                       help='Relion set of pseudoSubtomograms')
 
         form.addParam('averageSubtomogram', params.PointerParam, pointerClass='Volume',
                       pointerCondition='hasHalfMaps',
-                      condition='not inputFromMProtocol',
+                      condition='not inputFromMProtocol or replaceSpecies',
                       default=None,
                       label='Reference volume',
                       help='Average subtomogram with half maps')
 
         form.addParam('refMask', params.PointerParam, pointerClass='VolumeMask, Volume',
-                      condition='not inputFromMProtocol',
+                      condition='not inputFromMProtocol or replaceSpecies',
                       default=None,
                       label='Mask',
                       help='Path to a tight binary mask file. M will automatically expand and smooth it based on '
@@ -168,31 +179,31 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                            "later continuations keep the new value.")
         form.addParam('diameter', params.IntParam, default=None,
                       allowsNull=True,  # Required: checked in _validate, with a clear message
-                      condition='not inputFromMProtocol',
+                      condition='not inputFromMProtocol or replaceSpecies',
                       important=True,
                       label='Molecule diameter (Å)',
                       help='Molecule diameter in Angstrom.')
         form.addParam('symmetry', params.StringParam, default='C1',
-                      condition='not inputFromMProtocol',
+                      condition='not inputFromMProtocol or replaceSpecies',
                       label='Symmetry',
                       help='Default: C1. Symmetry of the template, e.g. C1, D7, O')
         form.addParam('temporal_samples', params.IntParam, default=1,
                       expertLevel=params.LEVEL_ADVANCED,
-                      condition='not inputFromMProtocol',
+                      condition='not inputFromMProtocol or replaceSpecies',
                       label='Temporal samples',
                       help="Number of temporal samples in each particle pose's trajectory. Usually "
                            "1 in the first run; it can be raised later in a continuation run "
                            "(Resample temporal samples).")
         form.addParam('angpix_resample', params.FloatParam, default=None,
                       expertLevel=params.LEVEL_ADVANCED,
-                      condition='not inputFromMProtocol',
+                      condition='not inputFromMProtocol or replaceSpecies',
                       allowsNull=True,
                       label='Angpix resample',
                       help="Resample half-maps and masks to this pixel size.")
         form.addParam('lowpass', params.FloatParam, default=None,
                       allowsNull=True,
                       expertLevel=params.LEVEL_ADVANCED,
-                      condition='not inputFromMProtocol',
+                      condition='not inputFromMProtocol or replaceSpecies',
                       label='Gaussian low-pass filter (Å)',
                       help="Optional low-pass filter (in Å), applied to both half-maps. Empty = "
                            "none.\n\n"
@@ -202,7 +213,7 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                            "instead of the half-maps' real one, and becomes less strict.")
         form.addParam('stopOnBadSetup', params.BooleanParam, default=True,
                       expertLevel=params.LEVEL_ADVANCED,
-                      condition='not inputFromMProtocol',
+                      condition='not inputFromMProtocol or replaceSpecies',
                       label='Stop if the setup check fails?',
                       help="Before refining, M reconstructs the species with the imported geometry "
                            "(MCore --iter 0) and compares it with the input half-maps. If it is "
@@ -216,7 +227,7 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                            "transferred to M. M then refines the geometry from the one imported.")
         form.addParam('useDenoiser', params.BooleanParam, default=False,
                       expertLevel=params.LEVEL_ADVANCED,
-                      condition='not inputFromMProtocol',
+                      condition='not inputFromMProtocol or replaceSpecies',
                       label='Use the denoiser?',
                       help="Regularize the species maps with M's neural-network denoiser, trained "
                            "on the half-maps when the species is created and after each "
@@ -360,6 +371,14 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                            "Continuing in M (Input from M protocol) doesn't need these particles: "
                            "it takes the coordinates from the first M run's input particles.")
 
+        form.addParam('exportBinning', params.FloatParam, default=1,
+                      condition='exportRelionParticles',
+                      expertLevel=params.LEVEL_ADVANCED,
+                      label='Binning of the exported particles',
+                      help="Binning relative to the output map: the pixel size is multiplied, and "
+                           "the box divided, by this factor. E.g. 2 for a 3D classification, much "
+                           "faster and with 4 times less disk than at full resolution.")
+
         # Threads = MCore worker processes per GPU, as in ProtWarpTSMotionCorr. It replaces
         # the --perdevice_refine option of older Warp versions, which MCore no longer
         # accepts. runProgram passes it as a repeated --devicelist with --perdevice 1, so
@@ -391,6 +410,13 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
             self._insertFunctionStep(self.checkSetupStep, needsGPU=True)
         else:
             self._insertFunctionStep(self.prepareMDataStep, needsGPU=False)
+            if self.replaceSpecies.get():
+                self._insertFunctionStep(self.removeSpeciesStep, needsGPU=False)
+                self._insertFunctionStep(self.writeParticlesStep, needsGPU=False)
+                self._insertFunctionStep(self.createPopulationStep, needsGPU=False)
+                self._insertFunctionStep(self.createSourcesStep, needsGPU=False)
+                self._insertFunctionStep(self.createSpeciesStep, needsGPU=True)
+                self._insertFunctionStep(self.checkSetupStep, needsGPU=True)
             if self.estimateWeights.get() != WEIGHTS_NO:
                 self._insertFunctionStep(self.estimateWeightsStep, needsGPU=True)
             if self.resampleTemporalSamples.get():
@@ -612,6 +638,14 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         # realpath: a chain of continuations links straight to the first run's images
         createLink(realpath(join(prevExtra, TILTIMAGES_FOLDER)), self._getTiltImagesDir())
 
+    def removeSpeciesStep(self):
+        """Remove the previous run's population, species and source from this run's copy, to
+        create new ones with the particles introduced. The tilt-series XMLs are kept: they
+        hold what M refined about the tilt-series."""
+        logger.info(cyanStr(">>> Removing the previous species (the tilt-series are kept)..."))
+        cleanPath(self._getPopulationPath(), join(self._getTiltSeriesDir(), 'versions'),
+                  *glob.glob(join(self._getTiltSeriesDir(), '*.source')))
+
     def estimateWeightsStep(self):
         """Estimate B-factor weights from the previous run's per-series FSCs (copied by
         prepareMDataStep) and write them into this run's tilt-series XMLs, as in Warp's
@@ -803,7 +837,10 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         coordinates are the ones every run's output particles refer to. The previous
         run's RelionParticles output can't be used: it doesn't exist if that run didn't
         export the particles (exportRelionParticles = No)."""
-        return self._getFirstMRun().inReParticles.get()
+        prot = self
+        while prot.inputFromMProtocol.get() and not prot.replaceSpecies.get():
+            prot = prot.inputToMProtocol.get()
+        return prot.inReParticles.get()
 
     def refinement(self, populationPath):
         msg = ">>>Refinement with 2D Image Warp: \n"
@@ -960,17 +997,17 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         inReParticles = self.getInputSetOfReParticles()
         coordSet = inReParticles.getCoordinates3D()
         tsSet = self._getInTsSet()
-        boxSize = self.AverageSubTomogram.getDim()[0]
+        boxSize = self._getExportBoxSize()
         acq = tsSet.getAcquisition()
         relionFolder = self._getExtraPath(RELION_FOLDER)
         are2dStacks = True
 
         psubtomoSet = createSetOfRelionPSubtomograms(self._getPath(),
-                                                     join(relionFolder, OPTIMISATION_SET_STAR),
+                                                     self.writeOptimisationSetStar(relionFolder),
                                                      coordSet,
                                                      template='pseudosubtomograms%s.sqlite',
                                                      tsSamplingRate=tsSet.getSamplingRate(),
-                                                     relionBinning=self._getSpeciesPixelSize() / tsSet.getSamplingRate(),
+                                                     relionBinning=self._getExportPixelSize() / tsSet.getSamplingRate(),
                                                      boxSize=boxSize,
                                                      are2dStacks=are2dStacks,
                                                      acquisition=acq)
@@ -990,13 +1027,13 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         matchingFolder = self._getExtraPath(MATCHING_FOLDER)
         output = self._getExtraPath(RELION_FOLDER)
         makePath(output)
-        boxSize = self.AverageSubTomogram.getDim()[0]
+        boxSize = self._getExportBoxSize()
         cmd = [
             f"--settings {abspath(settingFile)}",
             f"--input_directory {matchingFolder}",
             "--input_pattern *.star",
             f"--output_star {join(output, 'matching.star')}",
-            f"--output_angpix {self._getSpeciesPixelSize()}",
+            f"--output_angpix {self._getExportPixelSize()}",
             f"--box {boxSize}",
             # From the species: in a continuation run the form's diameter is not used
             f"--diameter {readWarpSpeciesDiameter(self._getProcessingSpeciesFile()):g}",
@@ -1078,6 +1115,14 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         """Pixel size of the species maps (create_species --angpix_resample if given,
         else the reference's), which the output maps and particles are written at."""
         return readWarpSpeciesPixelSize(self._getProcessingSpeciesFile())
+
+    def _getExportPixelSize(self) -> float:
+        """Pixel size of the particles exported for RELION."""
+        return self._getSpeciesPixelSize() * self.exportBinning.get()
+
+    def _getExportBoxSize(self) -> int:
+        """Box size (even) of the particles exported for RELION."""
+        return 2 * round(self.AverageSubTomogram.getDim()[0] / self.exportBinning.get() / 2)
 
     def _getTsPixelSize(self) -> float:
         """Tilt-series pixel size of the Warp settings: the unit of Tomo/Dimensions*."""
@@ -1224,8 +1269,19 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
     # --------------------------- INFO functions ------------------------------
     def _validate(self):
         errors = []
+        if self.exportRelionParticles.get() and not self.exportBinning.get() >= 1:
+            errors.append('Binning of the exported particles: it must be 1 or more.')
         if self.inputFromMProtocol.get():
-            return self._validatePreviousMRun()
+            errors += self._validatePreviousMRun()
+            if self.replaceSpecies.get():
+                if self.diameter.get() is None or self.diameter.get() <= 0:
+                    errors.append('Molecule diameter (Å): a positive diameter is required.')
+                if self.estimateWeights.get() != WEIGHTS_NO or self.resampleTemporalSamples.get():
+                    errors.append('The weights estimation and the resampling of the temporal samples '
+                                  'use the previous species, so they are not compatible with '
+                                  'replacing the particles: do them in a later run.')
+                errors += self._validateMask()
+            return errors
         diameter = self.diameter.get()
         if diameter is None or diameter <= 0:
             errors.append('Molecule diameter (Å): a positive diameter is required.')
