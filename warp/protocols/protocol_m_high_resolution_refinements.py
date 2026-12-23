@@ -24,12 +24,16 @@
 # *
 # ******************************************************************************
 import glob
+import json
 import logging
 import shutil
 import traceback
 from collections import defaultdict
 from os.path import join, abspath, exists, basename, realpath
+import xml.etree.ElementTree as eTree
 import emtools.metadata
+import numpy as np
+from scipy.spatial import cKDTree
 from pwem.convert.headers import fixVolume
 from pwem.objects import VolumeMask, FSC
 from pyworkflow import BETA
@@ -50,12 +54,12 @@ from warp.constants import MTOOLS, TILTSERIES_SETTINGS, CREATE_POPULATION, CREAT
     PROCESSING_SPECIES_HALF1, PROCESSING_SPECIES_HALF2, OUPUT_AVERAGE_SUBTOMOGRAM, PROCESSING_SPECIES_SPECIES, \
     PROCESSING_SPECIES_MASK, OUTPUT_MASK_SUBTOMOGRAM, SPECIES_FOLDER, OUTPUT_CTF_SERIES, TOMOSTAR_FOLDER, \
     OUTPUT_FSCS, PROCESSING_SPECIES_FSC, \
-    TILTIMAGES_FOLDER, RESAMPLE_TRAJECTORIES, ESTIMATE_WEIGHTS, M_SOURCE_NAME, M_REFINEMENT_TEMP, M_WEIGHTS_FSC_PATTERNS
+    TILTIMAGES_FOLDER, FRAMESERIES_FOLDER, RESAMPLE_TRAJECTORIES, ESTIMATE_WEIGHTS, M_SOURCE_NAME, M_REFINEMENT_TEMP, M_WEIGHTS_FSC_PATTERNS
 from warp.protocols.protocol_base_tomo import ProtWarpTomoBase
 from warp.utils import parseCtfXMLFile, extractGlobalResolution, modifyStarFileMultiTable, copyWarpSettings, \
     copyWarpTsXml, readWarpSettingsTomoDims, readWarpTsMoviePaths, readWarpTsGeometry, writeWarpTiltImages, \
     getWarpTiltImageName, readWarpSettingsPixelSize, readWarpSpeciesPixelSize, readWarpSpeciesFsc, M_FSC_COLUMNS, \
-    readWarpSpeciesDiameter, readWarpSpeciesTemporalSamples
+    copyWarpGain, readSourceHashes, readWarpSpeciesDiameter, readWarpSpeciesTemporalSamples
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +72,8 @@ WEIGHTS_ARGS = {WEIGHTS_PER_SERIES: '--resolve_items', WEIGHTS_PER_TILT: '--reso
 PROCESSING_POPULATION = 'processing.population'
 # Copy of the files MCore rewrites, taken before the refinement (refinementStep)
 PRE_REFINEMENT_FOLDER = 'pre_refinement'
+# Movie name -> tilt image name of each tilt-series, once the project uses the tilt movies
+TILT_MOVIES_MAP = 'tilt_movies.json'
 # checkSetupStep: M's first reconstruction may be at most this many times worse (in Å)
 # than the input half-maps. A wrong conversion (handedness, coordinates, volume size,
 # alignment) gives a much worse map or noise; a correct one gives about the same or better.
@@ -134,6 +140,27 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                            "(or by a later one that didn't refine the tilt-series).\n\n"
                            "Their half-sets (rlnRandomSubset) must be the ones of the exported "
                            "particles, and the reference must have been reconstructed with them.")
+
+        form.addParam('newMask', params.PointerParam, pointerClass='VolumeMask, Volume',
+                      condition='inputFromMProtocol and not replaceSpecies',
+                      allowsNull=True,
+                      expertLevel=params.LEVEL_ADVANCED,
+                      label='New mask (opt)',
+                      help='Continue with another mask, e.g. of one subunit for a focused refinement. '
+                           'Everything else is kept from the previous M run. For a focused '
+                           'refinement, refine only the image warp and the particle poses.')
+
+        form.addParam('keepParticles', params.PointerParam,
+                      pointerClass='RelionSetOfPseudoSubtomograms',
+                      condition='inputFromMProtocol and not replaceSpecies',
+                      allowsNull=True,
+                      expertLevel=params.LEVEL_ADVANCED,
+                      label='Keep only these particles (opt)',
+                      help='Continue only with the particles of the previous M run that are also in '
+                           'this set, e.g. the good classes of a RELION 3D classification of the '
+                           'particles exported by a previous M run. They are matched by position '
+                           '(closest one, up to a quarter of the particle diameter). The poses, the '
+                           'half-sets and the rest of the project are the ones of the previous run.')
 
         form.addParam('inReParticles', params.PointerParam,
                       condition='not inputFromMProtocol or replaceSpecies',
@@ -264,6 +291,25 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                            "image warp can't model for particles overlapping in projection. T is "
                            "the temporal resolution. Examples: leave blank = don't refine, "
                            "'4x6x1x41', '8x8x2x10' (cellular sample in Tegunov et al. 2021)")
+
+        form.addParam('refine_tiltmovies', params.BooleanParam, default=False,
+                      condition='inputFromMProtocol',
+                      expertLevel=params.LEVEL_ADVANCED,
+                      label='Refine tilt movie alignments',
+                      help="Refine the alignment of the frames of each tilt movie against the "
+                           "reference (MCore --refine_tiltmovies). It needs a good reference: do "
+                           "it once the other parameters have converged.\n\n"
+                           "The tilt images become the averages of the Warp motion correction "
+                           "run, without any later processing (e.g. X-rays or fiducials erasing).")
+
+        form.addParam('tiltMoviesProt', params.PointerParam,
+                      pointerClass='ProtWarpTSMotionCorr',
+                      condition='inputFromMProtocol and refine_tiltmovies',
+                      allowsNull=True,
+                      label='Warp motion correction run',
+                      help='Run of the Warp tilt-series motion correction that the tilt-series come '
+                           'from: its movies, gain, frame alignments and averages are used. Not '
+                           'needed if a previous M run of the chain already used the tilt movies.')
 
         form.addParam('refine_stageangles', params.BooleanParam, default=False,
                       label='Refine stage angles',
@@ -417,6 +463,13 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                 self._insertFunctionStep(self.createSourcesStep, needsGPU=False)
                 self._insertFunctionStep(self.createSpeciesStep, needsGPU=True)
                 self._insertFunctionStep(self.checkSetupStep, needsGPU=True)
+            else:
+                if self.keepParticles.get() is not None:
+                    self._insertFunctionStep(self.filterParticlesStep, needsGPU=False)
+                if self.newMask.get() is not None:
+                    self._insertFunctionStep(self.changeMaskStep, needsGPU=True)
+            if self.refine_tiltmovies.get() and self.tiltMoviesProt.get() is not None:
+                self._insertFunctionStep(self.useTiltMoviesStep, needsGPU=False)
             if self.estimateWeights.get() != WEIGHTS_NO:
                 self._insertFunctionStep(self.estimateWeightsStep, needsGPU=True)
             if self.resampleTemporalSamples.get():
@@ -637,6 +690,171 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
 
         # realpath: a chain of continuations links straight to the first run's images
         createLink(realpath(join(prevExtra, TILTIMAGES_FOLDER)), self._getTiltImagesDir())
+        # Tilt movies: not linked, as M rewrites their metadata when it refines them
+        if exists(join(prevExtra, TILT_MOVIES_MAP)):
+            copyFile(join(prevExtra, TILT_MOVIES_MAP), self._getExtraPath(TILT_MOVIES_MAP))
+            self.runJob('cp', f'-a --reflink=auto {join(prevExtra, FRAMESERIES_FOLDER)} '
+                              f'{self._getExtraPath(FRAMESERIES_FOLDER)}')
+
+    def changeMaskStep(self):
+        """Create the species again with the new mask, from the half-maps, the particles and
+        the settings of the previous one (MTools can't change the mask of a species)."""
+        logger.info(cyanStr(">>> Changing the mask of the species..."))
+        speciesFile = self._getProcessingSpeciesFile()
+        root = eTree.parse(speciesFile).getroot()
+        speciesParams = {node.get('Name'): node.get('Value') for node in root.findall('./Param')}
+        oldDir = self._getExtraPath('previous_species')
+        cleanPath(oldDir)
+        shutil.move(self.getProcessingFolder(), oldDir)
+        # Remove the species from the population, but keep the source
+        population = self._getProcessingPopulation()
+        tree = eTree.parse(population)
+        speciesNode = tree.getroot().find('Species')
+        for node in list(speciesNode):
+            speciesNode.remove(node)
+        tree.write(population, encoding='utf-8', xml_declaration=True)
+        args = [
+            f"--population {population}",
+            "--name processing_species",
+            f"--diameter {speciesParams['DiameterAngstrom']}",
+            f"--sym {speciesParams['Symmetry']}",
+            f"--temporal_samples {speciesParams['TemporalResolutionMovement']}",
+            f"--half1 {join(oldDir, PROCESSING_SPECIES_HALF1)}",
+            f"--half2 {join(oldDir, PROCESSING_SPECIES_HALF2)}",
+            f"--mask {self.newMask.get().getFileName()}",
+            f"--particles_m {join(oldDir, PROCESSING_SPECIES_PARTICLES)}",
+            f"--angpix {speciesParams['PixelSize']}"
+        ]
+        if speciesParams.get('ApplyDenoising') != 'True':
+            args.append("--dont_use_denoiser")
+        self.runProgram(MTOOLS, CREATE_SPECIES, args, useGpu=True)
+        logger.info(cyanStr(f">>> Global resolution with the new mask, before refining: "
+                            f"{self._readSpeciesResolution():.2f} Å"))
+        cleanPath(oldDir)
+
+    def filterParticlesStep(self):
+        """Keep in this run's copy of the species only the particles that are in the set
+        introduced (keepParticles), matched by position."""
+        logger.info(cyanStr(">>> Filtering the particles of the species..."))
+        inSet = self.keepParticles.get()
+        writer = convert50_tomo.Writer()
+        writer.pseudoSubtomograms2Star(inSet, self._getExtraPath(), isWarp=True)
+        sRate = inSet.getSamplingRate()
+        selected = defaultdict(list)
+        table = emtools.metadata.StarFile(self._getExtraPath('inParticles.star')).getTable('particles')
+        for row in table:
+            # Warp's coordinates are in pixels of the exported particles, from the corner of
+            # its volume; the offsets refined by RELION are subtracted
+            selected[removeBaseExt(row.rlnTomoName)].append(
+                [float(getattr(row, f'rlnCoordinate{ax}')) * sRate - float(getattr(row, f'rlnOrigin{ax}Angst'))
+                 for ax in 'XYZ'])
+        starFile = join(self.getProcessingFolder(), PROCESSING_SPECIES_PARTICLES)
+        maxDist = readWarpSpeciesDiameter(self._getProcessingSpeciesFile()) / 4
+        with open(starFile, encoding='utf-8-sig') as f:
+            lines = f.read().split('\n')
+        columns = []
+        header, rows, positions = [], [], defaultdict(list)
+        for line in lines:
+            values = line.split()
+            if line.startswith('_wrp'):
+                columns.append(values[0][1:])
+            if line.startswith('_') or not columns or len(values) != len(columns):
+                header.append(line)
+                continue
+            rowData = dict(zip(columns, values))
+            position = [self._getTemporalMean(rowData, f'wrpCoordinate{ax}') for ax in 'XYZ']
+            positions[removeBaseExt(rowData['wrpSourceName'])].append((len(rows), position))
+            rows.append(line)
+        keep = set()
+        for tsId, items in positions.items():
+            if tsId not in selected:
+                continue
+            tree = cKDTree([position for _, position in items])
+            distances, indices = tree.query(np.array(selected[tsId]))
+            keep.update(items[i][0] for dist, i in zip(distances, indices) if dist <= maxDist)
+        nSelected = sum(len(v) for v in selected.values())
+        logger.info(cyanStr(f">>> {len(keep)} particles kept of the {len(rows)} of the species "
+                            f"({nSelected} introduced)"))
+        if len(keep) < 0.9 * nSelected:
+            raise Exception(f'Only {len(keep)} of the {nSelected} particles introduced match the '
+                            f'positions of the previous M run: they do not seem to come from it.')
+        with open(starFile, 'w', encoding='utf-8') as f:
+            f.write('\n'.join([line for line in header if line.strip()] +
+                              [rows[i] for i in sorted(keep)]) + '\n')
+
+    def useTiltMoviesStep(self):
+        """Make this run's project use the tilt movies instead of the tilt images: copy the
+        frame-series metadata and averages of the Warp motion correction run, and point the
+        tilt-series to them. The gain, needed to read the frames, is set in M's source."""
+        if exists(self._getExtraPath(TILT_MOVIES_MAP)):
+            logger.info(cyanStr(">>> The project already uses the tilt movies"))
+            return
+        logger.info(cyanStr(">>> Pointing the project to the tilt movies..."))
+        mcProt = self.tiltMoviesProt.get()
+        srcDir = mcProt._getExtraPath(FRAMESERIES_FOLDER)
+        dstDir = self._getExtraPath(FRAMESERIES_FOLDER)
+        makePath(join(dstDir, 'average'))
+        moviesMap = {}
+        tsMSet = mcProt.inputTSMovies.get()
+        inTsSet = self._getInTsSet()
+        for tsId in self._getProjectTsIds():
+            tsM = tsMSet.getItem(TiltSeries.TS_ID_FIELD, tsId)
+            movies = {tiM.getAcquisitionOrder(): tiM.getFileName() for tiM in tsM.iterItems(iterate=False)}
+            ts = inTsSet.getItem(TiltSeries.TS_ID_FIELD, tsId)
+            movieByImage = {getWarpTiltImageName(tsId, ti): movies[ti.getAcquisitionOrder()]
+                            for ti in ts.iterItems(iterate=False)}
+            xmlFile = join(self._getTiltSeriesDir(), f'{tsId}.xml')
+            tomoStar = join(self._getTsStarDir(), f'{tsId}{TOMOSTAR_EXT}')
+            texts = {}
+            for fileName in (xmlFile, tomoStar):
+                with open(fileName, encoding='utf-8-sig') as f:
+                    texts[fileName] = f.read()
+            moviesMap[tsId] = {}
+            for imageName in [basename(p) for p in readWarpTsMoviePaths(xmlFile)]:
+                movieFile = movieByImage[imageName]
+                movieName = basename(movieFile)
+                root = removeBaseExt(movieName)
+                moviesMap[tsId][movieName] = imageName
+                copyFile(join(srcDir, f'{root}.xml'), join(dstDir, f'{root}.xml'))
+                copyFile(join(srcDir, 'average', f'{root}.mrc'), join(dstDir, 'average', f'{root}.mrc'))
+                createLink(realpath(movieFile), join(dstDir, movieName))
+                for fileName in texts:
+                    texts[fileName] = texts[fileName].replace(f'../{TILTIMAGES_FOLDER}/{imageName}',
+                                                              f'../{FRAMESERIES_FOLDER}/{movieName}')
+            for fileName, text in texts.items():
+                with open(fileName, 'w', encoding='utf-8') as f:
+                    f.write(text)
+        copyWarpGain(mcProt._getExtraPath(f'{FRAMESERIES_FOLDER}.settings'),
+                     [self._getTiltSeriesSettingsFn()],
+                     glob.glob(join(self._getTiltSeriesDir(), '*.source')))
+        self._updateDataHashes()
+        with open(self._getExtraPath(TILT_MOVIES_MAP), 'w') as f:
+            json.dump(moviesMap, f)
+
+    def _updateDataHashes(self):
+        """M matches the particles with the tilt-series by a hash of the image files, which
+        changes when the tilt images are replaced by the movies: the particles would be
+        silently ignored. Get the new hashes from a temporary source, and replace the old
+        ones in the source and the particles."""
+        tmpDir = self._getExtraPath('hash_population')
+        cleanPath(tmpDir)
+        makePath(tmpDir)
+        tmpSource = join(self._getTiltSeriesDir(), 'hash.source')
+        self.runProgram(MTOOLS, CREATE_POPULATION, [f"--directory {tmpDir}", "--name hash"])
+        self.runProgram(MTOOLS, CREATE_SOURCE, ["--name hash", "--dont_version",
+                                                f"--population {join(tmpDir, 'hash.population')}",
+                                                f"--processing_settings {self._getTiltSeriesSettingsFn()}"])
+        newHashes = readSourceHashes(tmpSource)
+        cleanPath(tmpDir, tmpSource)
+        for sourceFile in glob.glob(join(self._getTiltSeriesDir(), '*.source')):
+            hashes = {old: newHashes[name] for name, old in readSourceHashes(sourceFile).items()}
+            for fileName in (sourceFile, join(self.getProcessingFolder(), PROCESSING_SPECIES_PARTICLES)):
+                with open(fileName, encoding='utf-8-sig') as f:
+                    text = f.read()
+                for old, new in hashes.items():
+                    text = text.replace(old, new)
+                with open(fileName, 'w', encoding='utf-8') as f:
+                    f.write(text)
 
     def removeSpeciesStep(self):
         """Remove the previous run's population, species and source from this run's copy, to
@@ -818,6 +1036,10 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         tsId = ts.getTsId()
         xmlPath = join(self._getTiltSeriesDir(), f'{tsId}.xml')
         names = [basename(path) for path in readWarpTsMoviePaths(xmlPath)]
+        if exists(self._getExtraPath(TILT_MOVIES_MAP)):
+            with open(self._getExtraPath(TILT_MOVIES_MAP)) as f:
+                movies = json.load(f)[tsId]
+            names = [movies[name] for name in names]
         tiByName = {getWarpTiltImageName(tsId, ti): ti.clone() for ti in ts.iterItems()}
         missing = [name for name in names if name not in tiByName]
         if missing:
@@ -865,6 +1087,10 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
         if self.refine_particles.get():
             msg += "* Refinement Particles Poses\n"
             cmd.append("--refine_particles")
+
+        if self.inputFromMProtocol.get() and self.refine_tiltmovies.get():
+            msg += "* Refine tilt movie alignments\n"
+            cmd.append("--refine_tiltmovies")
 
         if self.refine_mag.get():
             msg += "* Refine anisotropic magnification\n"
@@ -1273,6 +1499,10 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
             errors.append('Binning of the exported particles: it must be 1 or more.')
         if self.inputFromMProtocol.get():
             errors += self._validatePreviousMRun()
+            prevProt = self.inputToMProtocol.get()
+            if self.refine_tiltmovies.get() and self.tiltMoviesProt.get() is None and prevProt is not None \
+                    and not exists(prevProt._getExtraPath(TILT_MOVIES_MAP)):
+                errors.append('Refine tilt movie alignments: the Warp motion correction run is required.')
             if self.replaceSpecies.get():
                 if self.diameter.get() is None or self.diameter.get() <= 0:
                     errors.append('Molecule diameter (Å): a positive diameter is required.')
