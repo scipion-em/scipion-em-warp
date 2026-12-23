@@ -747,6 +747,14 @@ def copyWarpGain(srcSettings: str, dstSettings: List[str], sources: List[str]):
         tree.write(fileName, encoding='utf-8', xml_declaration=True)
 
 
+def scaleWarpSpeciesResolution(speciesFile: str, factor: float):
+    """Multiply the global resolution (Å) stored in an M .species file."""
+    tree = eTree.parse(speciesFile)
+    node = tree.getroot().find("./Param[@Name='GlobalResolution']")
+    node.set('Value', f"{float(node.get('Value')) * factor:.6f}")
+    tree.write(speciesFile, encoding='utf-8', xml_declaration=True)
+
+
 def readSourceHashes(sourceFile: str) -> Dict[str, str]:
     """File name -> data hash of the tilt-series of an M .source file."""
     root = eTree.parse(sourceFile).getroot()

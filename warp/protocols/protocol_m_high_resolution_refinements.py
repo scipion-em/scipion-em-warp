@@ -59,7 +59,7 @@ from warp.protocols.protocol_base_tomo import ProtWarpTomoBase
 from warp.utils import parseCtfXMLFile, extractGlobalResolution, modifyStarFileMultiTable, copyWarpSettings, \
     copyWarpTsXml, readWarpSettingsTomoDims, readWarpTsMoviePaths, readWarpTsGeometry, writeWarpTiltImages, \
     getWarpTiltImageName, readWarpSettingsPixelSize, readWarpSpeciesPixelSize, readWarpSpeciesFsc, M_FSC_COLUMNS, \
-    copyWarpGain, readSourceHashes, readWarpSpeciesDiameter, readWarpSpeciesTemporalSamples
+    copyWarpGain, readSourceHashes, scaleWarpSpeciesResolution, readWarpSpeciesDiameter, readWarpSpeciesTemporalSamples
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +72,8 @@ WEIGHTS_ARGS = {WEIGHTS_PER_SERIES: '--resolve_items', WEIGHTS_PER_TILT: '--reso
 PROCESSING_POPULATION = 'processing.population'
 # Copy of the files MCore rewrites, taken before the refinement (refinementStep)
 PRE_REFINEMENT_FOLDER = 'pre_refinement'
+# Change of the species resolution to repeat a refinement that did nothing (refinementStep)
+NULL_REFINEMENT_FACTOR = 1.003
 # Movie name -> tilt image name of each tilt-series, once the project uses the tilt movies
 TILT_MOVIES_MAP = 'tilt_movies.json'
 # checkSetupStep: M's first reconstruction may be at most this many times worse (in Å)
@@ -931,6 +933,34 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                 copyFile(join(folder, name), join(backupDir, name))
         logger.info(cyanStr(">>> Running refinement with M..."))
         self.refinement(self._getPopulationPath())
+        if self._isNullRefinement():
+            # Seen in Warp 2.0.0dev41 with a box of 330 px at 4.6486 Å, but not at 4.66 Å
+            logger.warning(yellowStr(
+                "MCore did not refine anything: the score of all the tilt-series is 0. It happens "
+                "with some values of the species resolution, which sets the box size used in the "
+                f"refinement. Repeating it with a resolution {100 * (NULL_REFINEMENT_FACTOR - 1):.1f}% "
+                "worse..."))
+            for name, folder in self._getPreRefinementFiles():
+                copyFile(join(backupDir, name), join(folder, name))
+            scaleWarpSpeciesResolution(self._getProcessingSpeciesFile(), NULL_REFINEMENT_FACTOR)
+            self.refinement(self._getPopulationPath())
+            if self._isNullRefinement():
+                raise Exception("MCore did not refine anything: the score of all the tilt-series is 0, "
+                                "also after changing the species resolution slightly.")
+
+    def _isNullRefinement(self) -> bool:
+        """True if the optimization score of all the series is 0 (or NaN): MCore finishes without
+        errors, but it leaves the tilt-series and the particles as they were. Read from the logs
+        of its workers, which exist until the run is cleaned or MCore starts again."""
+        scores = []
+        for logFile in glob.glob(join(self._getPopulationPath(), M_REFINEMENT_TEMP, 'logs', '*-refine-*.log')):
+            with open(logFile, errors='ignore') as f:
+                scores += [line.split('Final score:')[1].strip() for line in f if 'Final score:' in line]
+        nNull = sum(score in ('0', '-0', 'NaN') for score in scores)
+        if scores:
+            logger.info(cyanStr(f">>> Refinement score: {len(scores) - nNull} of {len(scores)} "
+                                f"tilt-series refined"))
+        return bool(scores) and nNull == len(scores)
 
     def createOutputStep(self):
         logger.info(cyanStr(">>> Creating the outputs..."))
