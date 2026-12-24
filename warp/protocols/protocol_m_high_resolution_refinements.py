@@ -52,7 +52,7 @@ from warp.constants import MTOOLS, TILTSERIES_SETTINGS, CREATE_POPULATION, CREAT
     OUTPUT_FSCS, PROCESSING_SPECIES_FSC, \
     TILTIMAGES_FOLDER, RESAMPLE_TRAJECTORIES, ESTIMATE_WEIGHTS, M_SOURCE_NAME, M_REFINEMENT_TEMP, M_WEIGHTS_FSC_PATTERNS
 from warp.protocols.protocol_base_tomo import ProtWarpTomoBase
-from warp.utils import parseCtfXMLFile, extractGlobalResolution, modifyStarFileMultiTable, copyWarpSettings, \
+from warp.utils import warp2DefocusUV, parseCtfXMLFile, extractGlobalResolution, modifyStarFileMultiTable, copyWarpSettings, \
     copyWarpTsXml, readWarpSettingsTomoDims, readWarpTsMoviePaths, readWarpTsGeometry, writeWarpTiltImages, \
     getWarpTiltImageName, readWarpSettingsPixelSize, readWarpSpeciesPixelSize, readWarpSpeciesFsc, M_FSC_COLUMNS, \
     readWarpSpeciesDiameter, readWarpSpeciesTemporalSamples
@@ -1109,8 +1109,7 @@ class ProtWarpMHigResolutionRefinement(ProtWarpTomoBase):
                     index, defaultDefocusAngle
                 )
 
-                defocusU = defocus + defocusDelta
-                defocusV = defocus - defocusDelta
+                defocusU, defocusV = warp2DefocusUV(defocus, defocusDelta)
 
                 itemIndex = index + 1
 
