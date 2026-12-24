@@ -25,7 +25,7 @@
 # *
 # **************************************************************************
 import os
-from typing import Tuple, Set, List
+from typing import Dict, Tuple, Set, List
 
 import numpy as np
 import math
@@ -726,6 +726,39 @@ def copyWarpSettings(srcSettings: str, dstSettings: str, dataFolder: str, proces
     _getWarpSettingsImportParam(root, 'DataFolder').set('Value', os.path.abspath(dataFolder))
     _getWarpSettingsImportParam(root, 'ProcessingFolder').set('Value', os.path.abspath(processingFolder))
     tree.write(dstSettings, encoding='utf-8', xml_declaration=True)
+
+
+def copyWarpGain(srcSettings: str, dstSettings: List[str], sources: List[str]):
+    """Copy the gain reference (path and orientation) of a Warp .settings file to other
+    .settings files and to M's .source files, which have the same parameter names."""
+    srcRoot = eTree.parse(srcSettings).getroot()
+    gain = {name: _getWarpSettingsImportParam(srcRoot, name).get('Value')
+            for name in ('GainPath', 'GainFlipX', 'GainFlipY', 'GainTranspose')}
+    correctGain = _getWarpSettingsImportParam(srcRoot, 'CorrectGain').get('Value')
+    for fileName in dstSettings:
+        tree = eTree.parse(fileName)
+        for name, value in {**gain, 'CorrectGain': correctGain}.items():
+            _getWarpSettingsImportParam(tree.getroot(), name).set('Value', value)
+        tree.write(fileName, encoding='utf-8', xml_declaration=True)
+    for fileName in sources:
+        tree = eTree.parse(fileName)
+        for name, value in gain.items():
+            tree.getroot().find(f"./Param[@Name='{name}']").set('Value', value)
+        tree.write(fileName, encoding='utf-8', xml_declaration=True)
+
+
+def scaleWarpSpeciesResolution(speciesFile: str, factor: float):
+    """Multiply the global resolution (Å) stored in an M .species file."""
+    tree = eTree.parse(speciesFile)
+    node = tree.getroot().find("./Param[@Name='GlobalResolution']")
+    node.set('Value', f"{float(node.get('Value')) * factor:.6f}")
+    tree.write(speciesFile, encoding='utf-8', xml_declaration=True)
+
+
+def readSourceHashes(sourceFile: str) -> Dict[str, str]:
+    """File name -> data hash of the tilt-series of an M .source file."""
+    root = eTree.parse(sourceFile).getroot()
+    return {node.get('Name'): node.get('Hash') for node in root.findall('./Files/File')}
 
 
 def readWarpSettingsTomoDims(settingsFile: str) -> Tuple[int, int, int]:
