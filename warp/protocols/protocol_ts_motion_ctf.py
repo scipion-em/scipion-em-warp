@@ -46,7 +46,7 @@ from tomo.objects import (SetOfTiltSeriesM, SetOfTiltSeries, TiltImage,
 from warp import Plugin, WARP_TOOLS, CREATE_SETTINGS, TS_CTF, TS_DEFOCUS_HAND, FRAMESERIES_FOLDER, \
     AVERAGE_FOLDER, FRAMESERIES_SETTINGS, MRCS_EXT, EVEN, ODD, POWERSPECTRUM_FOLDER, FS_MOTION, FS_CTF, MRC_EXT
 from warp.protocols.protocol_base_tomo import ProtWarpTomoBase
-from warp.utils import parseCtfXMLFile, _getDefocusHand
+from warp.utils import warp2DefocusUV, parseCtfXMLFile, _getDefocusHand
 
 logger = logging.getLogger(__name__)
 
@@ -764,8 +764,7 @@ class ProtWarpTSMotionCorr(ProtWarpTomoBase):
             defocus = gridCtfData["Nodes"][index]
             defocusDelta = gridCtfData["DeltaNodes"].get(index, defaultDefocusDelta)
             defocusAngle = gridCtfData["AngleNodes"].get(index, defaultDefocusAngle)
-            defocusU = defocus + defocusDelta
-            defocusV = defocus - defocusDelta
+            defocusU, defocusV = warp2DefocusUV(defocus, defocusDelta)
 
             itemIndex = index + 1
             newCTFTomo = CTFTomo()

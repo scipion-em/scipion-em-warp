@@ -237,6 +237,17 @@ def extractAxisOffsets(xmlPath):
     return axisOffsetX, axisOffsetY
 
 
+def defocusUV2Warp(defocusU, defocusV):
+    """(Defocus, DefocusDelta) of Warp from Scipion's defocus U and V, in the same units.
+    DefocusDelta is the full difference: U|V = Defocus +|- DefocusDelta / 2."""
+    return (defocusU + defocusV) / 2, defocusU - defocusV
+
+
+def warp2DefocusUV(defocus, defocusDelta):
+    """Scipion's defocus U and V from Warp's Defocus and DefocusDelta (see defocusUV2Warp)."""
+    return defocus + defocusDelta / 2, defocus - defocusDelta / 2
+
+
 def updateCtFXMLFile(xmlPath, ctfTomoSeries, ts):
     tree = eTree.parse(xmlPath)
     root = tree.getroot()
@@ -269,8 +280,9 @@ def updateCtFXMLFile(xmlPath, ctfTomoSeries, ts):
         defocusU = ctf.getDefocusU() / 1e4
         defocusV = ctf.getDefocusV() / 1e4
 
-        defocusValues.append((defocusU + defocusV) / 2)
-        defocusDeltaValues.append((defocusU - defocusV) / 2)
+        defocus, defocusDelta = defocusUV2Warp(defocusU, defocusV)
+        defocusValues.append(defocus)
+        defocusDeltaValues.append(defocusDelta)
         defocusAngleValues.append(ctf.getDefocusAngle())
 
     def _updateGrid(gridName, values):
@@ -343,7 +355,7 @@ def writeCtfXml(xmlPath: str,
 
     Conventions (must stay in lockstep with the rest of the plugin):
       * Defocus is stored in MICRONS (Scipion keeps Angstrom -> /1e4), split into the
-        symmetric mean (GridCTF) and the astigmatism half-difference (GridCTFDefocusDelta),
+        symmetric mean (GridCTF) and the astigmatism U - V (GridCTFDefocusDelta),
         matching updateCtFXMLFile.
       * Grid Z-nodes follow getWarpTiltImages (enabled tilts, ascending tilt angle), the
         same list used to write the .tomostar, so grid index z lines up with Warp's
@@ -368,8 +380,9 @@ def writeCtfXml(xmlPath: str,
         ctf = ctfByAcqOrder[acqOrder]
         defocusU = ctf.getDefocusU() / 1e4
         defocusV = ctf.getDefocusV() / 1e4
-        defocusValues.append((defocusU + defocusV) / 2)
-        defocusDeltaValues.append((defocusU - defocusV) / 2)
+        defocus, defocusDelta = defocusUV2Warp(defocusU, defocusV)
+        defocusValues.append(defocus)
+        defocusDeltaValues.append(defocusDelta)
         defocusAngleValues.append(ctf.getDefocusAngle())
 
     nTilts = len(tiltImages)
