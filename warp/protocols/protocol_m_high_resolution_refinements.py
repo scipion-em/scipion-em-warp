@@ -43,7 +43,7 @@ from tomo.objects import CTFTomoSeries, CTFTomo, SetOfCTFTomoSeries,  AverageSub
 
 from warp.constants import *
 from warp.protocols.protocol_base import ProtWarpBase
-from warp.utils import updateCtFXMLFile, parseCtfXMLFile, extractGlobalResolution, modifyStarFileMultiTable
+from warp.utils import warp2DefocusUV, updateCtFXMLFile, parseCtfXMLFile, extractGlobalResolution, modifyStarFileMultiTable
 
 
 class ProtWarpMHigResolutionRefinement(ProtWarpBase):
@@ -708,8 +708,7 @@ class ProtWarpMHigResolutionRefinement(ProtWarpBase):
                     index, defaultDefocusAngle
                 )
 
-                defocusU = defocus + defocusDelta / 2
-                defocusV = defocus - defocusDelta / 2
+                defocusU, defocusV = warp2DefocusUV(defocus, defocusDelta)
 
                 itemIndex = index + 1
 

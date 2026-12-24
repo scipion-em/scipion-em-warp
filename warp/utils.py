@@ -230,6 +230,17 @@ def extractAxisOffsets(xmlPath):
     return axisOffsetX, axisOffsetY
 
 
+def defocusUV2Warp(defocusU, defocusV):
+    """(Defocus, DefocusDelta) of Warp from Scipion's defocus U and V, in the same units.
+    DefocusDelta is the full difference: U|V = Defocus +|- DefocusDelta / 2."""
+    return (defocusU + defocusV) / 2, defocusU - defocusV
+
+
+def warp2DefocusUV(defocus, defocusDelta):
+    """Scipion's defocus U and V from Warp's Defocus and DefocusDelta (see defocusUV2Warp)."""
+    return defocus + defocusDelta / 2, defocus - defocusDelta / 2
+
+
 def updateCtFXMLFile(xmlPath, ctfTomoSeries, ts):
     tree = eTree.parse(xmlPath)
     root = tree.getroot()
@@ -262,9 +273,9 @@ def updateCtFXMLFile(xmlPath, ctfTomoSeries, ts):
         defocusU = ctf.getDefocusU() / 1e4
         defocusV = ctf.getDefocusV() / 1e4
 
-        defocusValues.append((defocusU + defocusV) / 2)
-        # Warp's DefocusDelta is the full difference: U|V = Defocus +|- DefocusDelta / 2
-        defocusDeltaValues.append(defocusU - defocusV)
+        defocus, defocusDelta = defocusUV2Warp(defocusU, defocusV)
+        defocusValues.append(defocus)
+        defocusDeltaValues.append(defocusDelta)
         defocusAngleValues.append(ctf.getDefocusAngle())
 
     def _updateGrid(gridName, values):

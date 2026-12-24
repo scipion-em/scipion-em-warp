@@ -38,7 +38,7 @@ from tomo.protocols import ProtTomoBase
 from warp import Plugin
 from warp.protocols.protocol_base import ProtTSMovieAlignBase
 from warp.constants import *
-from warp.utils import parseCtfXMLFile, tomoStarGenerate
+from warp.utils import warp2DefocusUV, parseCtfXMLFile, tomoStarGenerate
 
 
 class ProtWarpTSMotionCorr(ProtTomoBase, ProtTSMovieAlignBase):
@@ -615,8 +615,7 @@ class ProtWarpTSMotionCorr(ProtTomoBase, ProtTSMovieAlignBase):
                         index, defaultDefocusAngle
                     )
 
-                    defocusU = defocus + defocusDelta / 2
-                    defocusV = defocus - defocusDelta / 2
+                    defocusU, defocusV = warp2DefocusUV(defocus, defocusDelta)
 
                     itemIndex = index + 1
 
